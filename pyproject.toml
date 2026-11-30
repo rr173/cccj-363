@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ptysvc"
+version = "1.0.0"
+description = "PTY-backed interactive session service for internal training tools"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "websockets>=12",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27"]
+
+[project.scripts]
+ptysvc-control = "ptysvc.control:main"
+
+[tool.setuptools]
+packages = ["ptysvc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

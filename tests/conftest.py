@@ -1,0 +1,306 @@
+"""Test harness: run a control service in-process on a free port.
+
+The tests drive the *public* HTTP/WebSocket interface only, exactly like the
+internal training tool's clients would.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+import httpx
+import pytest
+import uvicorn
+import websockets
+
+from ptysvc import config as config_mod
+from ptysvc import control as control_mod
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@dataclass
+class ControlHandle:
+    home: str
+    port: int
+    server: uvicorn.Server
+    thread: object
+
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def ws_base(self) -> str:
+        return f"ws://127.0.0.1:{self.port}"
+
+
+class ControlProcess:
+    """A control service in a *separate* OS process, killable with SIGKILL."""
+
+    def __init__(self, home: str, env: dict | None = None):
+        self.home = home
+        self.port = free_port()
+        self.env = dict(os.environ)
+        self.env.update(env or {})
+        self.env["PYTHONPATH"] = ROOT
+        self.proc: subprocess.Popen | None = None
+
+    def start(self, timeout: float = 25.0) -> None:
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "ptysvc.control", "--home", self.home,
+             "--port", str(self.port), "--host", "127.0.0.1"],
+            env=self.env,
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                r = httpx.get(f"http://127.0.0.1:{self.port}/healthz", timeout=0.5)
+                if r.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError("control process did not start")
+
+    def kill(self) -> None:
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+            self.proc = None
+
+    def terminate(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
+            self.proc = None
+
+    # uniform interface with ControlHandle ------------------------------
+    @property
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def ws_base(self) -> str:
+        return f"ws://127.0.0.1:{self.port}"
+
+
+def cleanup_daemons(home: str) -> None:
+    from ptysvc import catalog, supervisor
+    from ptysvc.config import Config
+
+    cfg = Config(home=home)
+    try:
+        conn = catalog.connect(cfg.db_path, readonly=True)
+        rows = conn.execute("SELECT session_id FROM sessions").fetchall()
+        conn.close()
+    except Exception:
+        return
+    for (sid,) in rows:
+        try:
+            supervisor.daemon_signal(cfg, sid, 9)
+        except Exception:
+            pass
+
+
+@pytest.fixture
+def control(tmp_path):
+    home = str(tmp_path / "home")
+    os.makedirs(home)
+    cfg = config_mod.Config(home=home)
+    app = control_mod.create_app(cfg)
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                           log_level="warning"))
+    import threading
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.05)
+    yield ControlHandle(home=home, port=port, server=server, thread=thread)
+    server.should_exit = True
+    thread.join(timeout=10)
+    cleanup_daemons(home)
+
+
+# ---------------------------------------------------------------------------
+# Websocket helper: one receiver task per client, so tests may send and wait
+# concurrently (which is exactly what a handoff race does).
+# ---------------------------------------------------------------------------
+class Client:
+    def __init__(self, ws, client_id: str):
+        self.ws = ws
+        self.client_id = client_id
+        self.chunks: list[tuple[int, bytes]] = []   # (absolute offset, bytes)
+        self.messages: list[dict] = []
+        self.gaps: list[dict] = []
+        self.offset = 0
+        self.final: dict | None = None
+        self.welcome: dict = {}
+        self._waiters: list[tuple] = []
+        self._recv_task: asyncio.Task | None = None
+        self._recv_error: BaseException | None = None
+
+    @classmethod
+    async def connect(cls, ctl, session_id: str, offset: int | None = None,
+                      client_id: str | None = None) -> "Client":
+        ws = await websockets.connect(f"{ctl.ws_base}/ws/{session_id}",
+                                      max_size=32 * 1024 * 1024)
+        await ws.send(json.dumps({"type": "hello", "offset": offset,
+                                  "client_id": client_id}))
+        first = json.loads(await ws.recv())
+        assert first["type"] == "welcome", first
+        c = cls(ws, first["client_id"])
+        c.welcome = first
+        c.offset = first["offset"]
+        c._recv_task = asyncio.create_task(c._receiver(), name=f"recv-{c.client_id[:6]}")
+        return c
+
+    async def _receiver(self) -> None:
+        try:
+            while True:
+                raw = await self.ws.recv()
+                self._absorb(raw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:      # connection closed
+            self._recv_error = exc
+
+    def _absorb(self, raw) -> None:
+        if isinstance(raw, bytes):
+            (off,) = struct.unpack(">Q", raw[:8])
+            data = raw[8:]
+            self.chunks.append((off, data))
+            self.offset = off + len(data)
+        else:
+            msg = json.loads(raw)
+            self.messages.append(msg)
+            if msg["type"] == "gap":
+                self.gaps.append(msg)
+            elif msg["type"] == "final":
+                self.final = msg
+        if self._waiters:
+            keep = []
+            for pred, fut, start in self._waiters:
+                if pred(self):
+                    if not fut.done():
+                        fut.set_result(True)
+                else:
+                    keep.append((pred, fut, start))
+            self._waiters = keep
+
+    async def pump(self, timeout: float = 1.0) -> None:
+        """Wait *timeout* seconds while the receiver keeps absorbing."""
+        await asyncio.sleep(timeout)
+
+    async def wait_until(self, pred, timeout: float = 5.0) -> None:
+        if pred(self):
+            return
+        fut = asyncio.get_running_loop().create_future()
+        entry = (pred, fut, 0)
+        self._waiters.append(entry)
+        try:
+            await asyncio.wait_for(fut, timeout)
+        finally:
+            if entry in self._waiters:
+                self._waiters.remove(entry)
+
+    async def wait_message(self, type_: str, timeout: float = 5.0) -> dict:
+        def found(c):
+            return any(m["type"] == type_ for m in c.messages)
+
+        await self.wait_until(found, timeout)
+        for m in self.messages:
+            if m["type"] == type_:
+                return m
+        raise AssertionError(f"no {type_}")
+
+    async def send(self, msg: dict) -> None:
+        await self.ws.send(json.dumps(msg))
+
+    async def call(self, msg: dict, expect: str, timeout: float = 10.0, match=None) -> dict:
+        """Send and wait for a matching reply."""
+        before = len(self.messages)
+
+        def found(c):
+            return any(m["type"] == expect and (match is None or match(m))
+                       for m in c.messages[before:])
+
+        await self.send(msg)
+        await self.wait_until(found, timeout)
+        for m in self.messages[before:]:
+            if m["type"] == expect and (match is None or match(m)):
+                return m
+        raise AssertionError(f"no {expect}")
+
+    def text(self) -> bytes:
+        return b"".join(data for _off, data in self.chunks)
+
+    def contiguous(self) -> bool:
+        """Chunks never overlap and are monotone.  A jump is allowed only when
+        the server explicitly announced a missing range starting there."""
+        allowed = {g["available_from"] for g in self.gaps}
+        expected = None
+        for off, data in self.chunks:
+            if expected is not None and off != expected and off not in allowed:
+                return False
+            if expected is not None and off < expected:
+                return False
+            expected = off + len(data)
+        return True
+
+    async def ack(self) -> None:
+        await self.send({"type": "ack", "offset": self.offset})
+
+    async def close(self) -> None:
+        if self._recv_task is not None:
+            self._recv_task.cancel()
+            try:
+                await self._recv_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        try:
+            await self.ws.close()
+        except Exception:
+            pass
+
+
+async def wait_until(predicate, timeout: float = 10.0, interval: float = 0.05):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if asyncio.iscoroutine(value):
+            value = await value
+        if value:
+            return value
+        await asyncio.sleep(interval)
+    raise AssertionError("condition not met in time")
+
+
+def http_new_session(ctl) -> dict:
+    r = httpx.post(f"{ctl.base}/sessions", timeout=30)
+    assert r.status_code == 201, r.text
+    return r.json()
