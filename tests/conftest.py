@@ -146,6 +146,56 @@ def control(tmp_path):
     cleanup_daemons(home)
 
 
+def _seat_env(seat_count: int, claim_timeout: float,
+              sweep_interval: float, starting_grace: float) -> dict:
+    return {
+        "PTYSVC_SEAT_MODE": "1",
+        "PTYSVC_SEAT_COUNT": str(seat_count),
+        "PTYSVC_SEAT_CLAIM_TIMEOUT": str(claim_timeout),
+        "PTYSVC_SEAT_SWEEP_INTERVAL": str(sweep_interval),
+        "PTYSVC_SEAT_STARTING_GRACE": str(starting_grace),
+    }
+
+
+@pytest.fixture
+def seat_control(tmp_path):
+    """One in-process control service with seat mode enabled (1 seat)."""
+    home = str(tmp_path / "home")
+    os.makedirs(home)
+    cfg = config_mod.Config(
+        home=home, seat_mode=True, seat_count=1, seat_claim_timeout=30.0,
+        seat_sweep_interval=0.1, seat_starting_grace=3.0)
+    app = control_mod.create_app(cfg)
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                           log_level="warning"))
+    import threading
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.05)
+    handle = ControlHandle(home=home, port=port, server=server, thread=thread)
+    yield handle
+    server.should_exit = True
+    thread.join(timeout=10)
+    cleanup_daemons(home)
+
+
+class SeatControlProcess(ControlProcess):
+    """A separate killable control process with seat reservations enabled."""
+
+    def __init__(self, home: str, seat_count: int = 1, claim_timeout: float = 2.0,
+                 sweep_interval: float = 0.1, starting_grace: float = 3.0):
+        super().__init__(home, env=_seat_env(seat_count, claim_timeout,
+                                             sweep_interval, starting_grace))
+
+
 # ---------------------------------------------------------------------------
 # Websocket helper: one receiver task per client, so tests may send and wait
 # concurrently (which is exactly what a handoff race does).

@@ -56,11 +56,24 @@ class Config:
     # housekeeping
     idle_after_exit: float = 3600.0
     log_level: str = "INFO"
+    # practice-seat reservations (only active when seat_mode is enabled)
+    seat_mode: bool = False
+    seat_count: int = 1
+    seat_claim_timeout: float = 30.0
+    seat_sweep_interval: float = 0.25
+    seat_starting_grace: float = 15.0
+    seat_retry_interval: float = 0.5
 
     def __post_init__(self) -> None:
         self.home = os.path.abspath(self.home)
         self.db_path = os.path.abspath(self.db_path or os.path.join(self.home, "catalog.db"))
         self.sessions_dir = os.path.abspath(self.sessions_dir or os.path.join(self.home, "sessions"))
+        if not isinstance(self.seat_count, int) or self.seat_count < 1:
+            raise ValueError("seat_count must be a positive integer")
+        if self.seat_claim_timeout <= 0:
+            raise ValueError("seat_claim_timeout must be positive")
+        if self.seat_sweep_interval <= 0 or self.seat_starting_grace <= 0:
+            raise ValueError("seat sweep/grace intervals must be positive")
         self._socket_dir = self._resolve_socket_dir()
 
     def _resolve_socket_dir(self) -> str:
@@ -135,6 +148,11 @@ _ENV_MAP = {
     "PTYSVC_FLOOD_BYTES": ("flood_bytes", int),
     "PTYSVC_IDLE_AFTER_EXIT": ("idle_after_exit", float),
     "PTYSVC_LOG_LEVEL": ("log_level", str),
+    "PTYSVC_SEAT_MODE": ("seat_mode", lambda v: str(v).lower() in ("1", "true", "yes", "on")),
+    "PTYSVC_SEAT_COUNT": ("seat_count", int),
+    "PTYSVC_SEAT_CLAIM_TIMEOUT": ("seat_claim_timeout", float),
+    "PTYSVC_SEAT_SWEEP_INTERVAL": ("seat_sweep_interval", float),
+    "PTYSVC_SEAT_STARTING_GRACE": ("seat_starting_grace", float),
 }
 
 

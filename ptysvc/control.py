@@ -39,6 +39,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import struct
 import time
 from contextlib import asynccontextmanager
@@ -46,7 +47,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
-from . import catalog, journal, proto, supervisor
+from . import catalog, journal, proto, reservation, supervisor
 from . import config
 from .config import Config, read_json
 from .supervisor import BackendError
@@ -195,6 +196,195 @@ class Backend:
 
 
 # ---------------------------------------------------------------------------
+# Practice-seat reservation manager
+# ---------------------------------------------------------------------------
+class SeatManager:
+    """Drives the reservation state machine from inside a control process.
+
+    Every control process runs one of these.  The durable decisions (who
+    holds a seat, which ticket expired, queue order) are made by
+    :mod:`ptysvc.reservation` inside serialised SQLite transactions; this
+    class only performs the process-level work those decisions require:
+
+    * periodic sweeps, so seats keep moving even when nobody is polling,
+    * recovery of ``starting`` tickets whose owning control process died
+      between the claim and exercise readiness,
+    * releasing seats when an exercise demonstrably ended.
+    """
+
+    def __init__(self, cfg: Config, hub: "Hub"):
+        self.cfg = cfg
+        self.hub = hub
+        self.task: asyncio.Task | None = None
+        self.stopping = asyncio.Event()
+        # Tickets currently being reconciled in this process, so the sweep
+        # and an HTTP claim thread never start the same session twice.
+        self.in_recovery: set[str] = set()
+        # Running tickets currently being re-verified; idempotent but bounded.
+        self.in_check: set[str] = set()
+
+    def start(self) -> None:
+        self.stopping.clear()
+        self.task = asyncio.create_task(self._loop(), name="seat-sweep")
+
+    async def stop(self) -> None:
+        self.stopping.set()
+        if self.task is not None:
+            self.task.cancel()
+            try:
+                await self.task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _loop(self) -> None:
+        # An immediate sweep on boot reconciles tickets left ``starting`` by a
+        # control process that was SIGKILLed.
+        while not self.stopping.is_set():
+            try:
+                await self._tick()
+            except Exception:
+                log.exception("seat sweep failed")
+            try:
+                await asyncio.wait_for(self.stopping.wait(), self.cfg.seat_sweep_interval)
+            except asyncio.TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                return
+
+    async def _tick(self) -> None:
+        recoveries, checks = await asyncio.to_thread(reservation.sweep,
+                                                     self.cfg.db_path)
+        for rec in recoveries:
+            if rec.ticket["ticket_id"] in self.in_recovery:
+                continue
+            self.in_recovery.add(rec.ticket["ticket_id"])
+            asyncio.create_task(
+                self._recover(rec),
+                name=f"seat-recover-{rec.ticket['ticket_id'][:8]}")
+        for chk in checks:
+            tid = chk.ticket["ticket_id"]
+            if tid in self.in_check or tid in self.in_recovery:
+                continue
+            self.in_check.add(tid)
+            task = asyncio.create_task(
+                self._check_running(chk),
+                name=f"seat-check-{tid[:8]}")
+            task.add_done_callback(lambda _t, t=tid: self.in_check.discard(t))
+
+    async def _recover(self, rec: reservation.Recovery) -> None:
+        ticket = rec.ticket
+        tid = ticket["ticket_id"]
+        try:
+            outcome = await self._reconcile_starting(ticket)
+            if outcome == "running":
+                reservation.mark_running(self.cfg.db_path, tid)
+                log.info("recovered starting ticket %s on session %s",
+                         tid, ticket.get("session_id"))
+            else:
+                reason = outcome if isinstance(outcome, str) else "start failed"
+                reservation.mark_failed(self.cfg.db_path, tid, reason)
+                log.warning("ticket %s failed recovery: %s", tid, reason)
+        except Exception:
+            log.exception("recovery attempt failed for ticket %s; will retry", tid)
+            # Push the recovery deadline forward so the next sweep retries
+            # instead of hot-looping on a persistently failing spawn.
+            self._postpone_recovery(tid)
+        finally:
+            self.in_recovery.discard(tid)
+
+    def _postpone_recovery(self, ticket_id: str) -> None:
+        conn = catalog.connect(self.cfg.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE tickets SET recover_after=? WHERE ticket_id=? AND state=?",
+                (time.time() + self.cfg.seat_retry_interval, ticket_id,
+                 reservation.STARTING),
+            )
+            conn.commit()
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    async def _check_running(self, chk: reservation.RunningCheck) -> None:
+        """Release a running ticket's seat only on a durable end signal.
+
+        A transiently unreachable daemon, an in-flight 'end' request or a
+        lost HTTP response never release the seat: only state.json showing
+        the finalized/exited session (tail already drained by the daemon)
+        does.  When the daemon is merely unreachable we let
+        ``connect_backend`` restart it in resume mode and re-check.
+        """
+        sid = chk.session_id
+        ticket_id = chk.ticket["ticket_id"]
+        state = self.hub.state(sid)
+        if state and (state.get("phase") == "finalized"
+                      or state.get("state") == "exited"):
+            await self.on_session_final(sid)
+            return
+        row = self.hub.row(sid)
+        if row is None:
+            # Catalogue row gone (e.g. DELETE already processed the release);
+            # nothing live can remain, finish the ticket so the seat frees.
+            await self.on_session_final(sid)
+            return
+        # Best effort: connect (restarting a dead daemon without re-spawning
+        # the exercise if needed).  Failure here means "try again later", it
+        # must never release the seat.
+        try:
+            be = await self.hub.connect_backend(sid)
+            if be is not None and be.status.get("state") == "exited":
+                await self.on_session_final(sid)
+        except Exception:
+            log.debug("running ticket %s check deferred", ticket_id)
+
+    async def _reconcile_starting(self, ticket: dict) -> str:
+        """Decide the fate of a ``starting`` ticket after a crash/restart.
+
+        Returns ``"running"`` when the exercise is (or can be made) live,
+        otherwise a failure reason string.  Never spawns a second exercise:
+        if a daemon/session already exists we reconnect to it, and a missing
+        state file means the first spawn never happened at all.
+        """
+        sid = ticket.get("session_id")
+        if sid is None:
+            # The previous process died before attaching a session: nothing
+            # could have been started yet, so *this* process owns the start.
+            return await self._start_fresh(ticket)
+        row = self.hub.row(sid)
+        state = self.hub.state(sid)
+        if row is None or not state:
+            # Catalogue/state vanished (manual cleanup): no live session can
+            # exist any more, and no new one may be invented.
+            return "session records removed before readiness"
+        phase = state.get("phase")
+        if phase == "finalized" or state.get("state") == "exited":
+            return f"exercise exited before readiness: {state.get('exit')}"
+        # The daemon should be live (or restartable without re-spawning the
+        # exercise).  A successful backend connection proves readiness.
+        be = await self.hub.connect_backend(sid)
+        if be is None:
+            raise ConnectionError("session daemon unreachable; retry later")
+        return "running"
+
+    async def _start_fresh(self, ticket: dict) -> str:
+        """Complete a start whose session was never attached."""
+        info = await self.hub.create_session_for_ticket(ticket)
+        if isinstance(info, dict):
+            return "running"
+        return str(info)
+
+    async def on_session_final(self, session_id: str) -> None:
+        """Called when an exercise demonstrably ended (tail drained)."""
+        try:
+            await asyncio.to_thread(reservation.mark_finished,
+                                   self.cfg.db_path, session_id)
+        except Exception:
+            log.exception("could not release seat for session %s", session_id)
+
+
+# ---------------------------------------------------------------------------
 # WebSocket client
 # ---------------------------------------------------------------------------
 class WsClient:
@@ -217,6 +407,10 @@ class Hub:
         self.event_tasks: dict[str, asyncio.Task] = {}
         self.presence_task: asyncio.Task | None = None
         self.stopping = asyncio.Event()
+        # Serialises the process-level part of session creation so two claims
+        # (or a claim plus crash recovery) cannot spawn the same ticket twice.
+        self.start_locks: dict[str, asyncio.Lock] = {}
+        self.seats = SeatManager(cfg, self) if cfg.seat_mode else None
 
     # -- catalogue -----------------------------------------------------
     def row(self, session_id: str) -> dict | None:
@@ -298,6 +492,11 @@ class Hub:
                     await _ws_send_json(c, {"type": "final",
                                             "offset": ev.get("final_offset"),
                                             "exit": ev.get("exit")})
+                # The exercise ended and the PTY tail was drained: this is the
+                # durable, unambiguous signal that the seat may be released.
+                # A mere 'end' request or a dropped HTTP response never is.
+                if self.cfg.seat_mode:
+                    asyncio.create_task(self.seats.on_session_final(session_id))
             elif kind == "input_result":
                 # Every input frame gets exactly one authoritative reply: the
                 # synchronous answer to the request.  The daemon also emits an
@@ -330,6 +529,8 @@ class Hub:
 
     async def shutdown(self) -> None:
         self.stopping.set()
+        if self.seats is not None:
+            await self.seats.stop()
         if self.presence_task is not None:
             self.presence_task.cancel()
         for task in self.event_tasks.values():
@@ -337,6 +538,82 @@ class Hub:
         for be in list(self.backends.values()):
             await be.close()
         self.backends.clear()
+
+    # -- reservations --------------------------------------------------
+    def start_lock(self, ticket_id: str) -> asyncio.Lock:
+        lock = self.start_locks.get(ticket_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.start_locks[ticket_id] = lock
+        return lock
+
+    async def create_session_for_ticket(self, ticket: dict) -> dict | str:
+        """Start (or re-attach to) the one exercise session of a ticket.
+
+        Returns the create-session response dict on success, or a failure
+        reason string.  The reservation row is moved to ``running`` only after
+        the daemon answers, so a process killed at any instant leaves a
+        recoverable ``starting`` ticket rather than a leaked double start.
+        """
+        ticket_id = ticket["ticket_id"]
+        async with self.start_lock(ticket_id):
+            # Re-read under the lock: another task (recovery / resend) may
+            # already have done the work.
+            fresh = reservation.get_by_id(self.cfg.db_path, ticket_id)
+            if fresh is None:
+                return "ticket vanished"
+            if fresh["state"] == reservation.RUNNING and fresh["session_id"]:
+                return await self._session_payload(fresh["session_id"])
+            if fresh["state"] == reservation.FAILED:
+                return fresh.get("failure") or "start previously failed"
+            if fresh["state"] != reservation.STARTING:
+                return f"ticket no longer starting (state={fresh['state']})"
+            if fresh["session_id"]:
+                # Session already attached by a process that died before
+                # readiness: reconnect, never spawn a second exercise.
+                be = await self.connect_backend(fresh["session_id"])
+                if be is None:
+                    raise ConnectionError("session daemon unreachable; retry later")
+                reservation.mark_running(self.cfg.db_path, ticket_id)
+                return await self._session_payload(fresh["session_id"])
+            try:
+                payload = await self._spawn_new_session()
+            except Exception as exc:  # definitive spawn failure
+                log.exception("ticket %s session spawn failed", ticket_id)
+                reservation.mark_failed(self.cfg.db_path, ticket_id, str(exc))
+                return str(exc)
+            reservation.attach_session(self.cfg.db_path, ticket_id,
+                                       payload["session_id"])
+            reservation.mark_running(self.cfg.db_path, ticket_id)
+            return payload
+
+    async def _spawn_new_session(self) -> dict:
+        """The existing direct-create path, factored out for reuse."""
+        session_id = new_id()
+        secret = new_id()[:16]
+        token = new_id()
+        catalog.add_session(self.cfg.db_path, session_id, token,
+                            self.cfg.socket_path(session_id), secret)
+        try:
+            pid = supervisor.spawn(self.cfg, session_id, secret, token,
+                                   start_new=True)
+        except Exception:
+            catalog.remove_session(self.cfg.db_path, session_id)
+            raise
+        be = await self.connect_backend(session_id)
+        status = be.status if be is not None else self.state(session_id)
+        return {
+            "session_id": session_id,
+            "ws_url": f"/ws/{session_id}",
+            "daemon_pid": pid,
+            "status": status,
+        }
+
+    async def _session_payload(self, session_id: str) -> dict:
+        be = await self.connect_backend(session_id)
+        status = be.status if be is not None else self.state(session_id)
+        return {"session_id": session_id, "ws_url": f"/ws/{session_id}",
+                "daemon_pid": (status or {}).get("daemon_pid"), "status": status}
 
 
 async def _ws_send_json(client: WsClient, msg: dict) -> None:
@@ -632,12 +909,21 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or Config()
     cfg.ensure_dirs()
     catalog.init(cfg.db_path)
+    seat_cfg = None
+    if cfg.seat_mode:
+        seat_cfg = reservation.init(
+            cfg.db_path,
+            reservation.SeatConfig(cfg.seat_mode, cfg.seat_count,
+                                   cfg.seat_claim_timeout),
+        )
     hub = Hub(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         hub.stopping.clear()
         hub.presence_task = asyncio.create_task(hub.presence_loop(), name="presence")
+        if hub.seats is not None:
+            hub.seats.start()
         yield
         await hub.shutdown()
 
@@ -650,30 +936,138 @@ def create_app(cfg: Config | None = None) -> FastAPI:
 
     @app.get("/healthz")
     async def healthz():
-        return {"ok": True, "pid": os.getpid(), "home": cfg.home,
-                "sessions_open": len(hub.backends)}
+        out = {"ok": True, "pid": os.getpid(), "home": cfg.home,
+               "sessions_open": len(hub.backends), "seat_mode": cfg.seat_mode}
+        if cfg.seat_mode:
+            try:
+                out["seats"] = reservation.occupancy(cfg.db_path)
+            except Exception:
+                pass
+        return out
+
+    # -- practice-seat reservation API (only when seat mode is on) -----
+    def _seat_error(exc: reservation.SeatError) -> HTTPException:
+        return HTTPException(exc.status, detail={"error": exc.code,
+                                                 "message": exc.message})
+
+    if cfg.seat_mode:
+        @app.post("/tickets")
+        async def enroll_ticket(body: dict | None = None):
+            """Enrol a student by request number.
+
+            Repeated enrolment with the same request number returns the
+            original ticket unchanged (same ticket id, queue position, state).
+            """
+            body = body or {}
+            request_no = body.get("request_no")
+            if not isinstance(request_no, str) or not request_no.strip():
+                raise HTTPException(400, detail={"error": "bad_request",
+                                                 "message": "request_no is required"})
+            request_no = request_no.strip()
+            if len(request_no) > 200:
+                raise HTTPException(400, detail={"error": "bad_request",
+                                                 "message": "request_no too long"})
+            try:
+                ticket = await asyncio.to_thread(reservation.enroll, cfg.db_path,
+                                                 request_no, new_id())
+                # A seat may already be free; let the state machine decide at once.
+                await asyncio.to_thread(reservation.sweep, cfg.db_path)
+            except reservation.SeatError as exc:
+                raise _seat_error(exc)
+            return JSONResponse(reservation.public_view(ticket), status_code=201)
+
+        @app.get("/tickets/{request_no}")
+        async def get_ticket(request_no: str):
+            ticket = await asyncio.to_thread(reservation.get_by_request,
+                                             cfg.db_path, request_no)
+            if ticket is None:
+                raise HTTPException(404, detail={"error": "not_found",
+                                                 "message": "no ticket for this request number"})
+            return reservation.public_view(ticket)
+
+        @app.get("/tickets")
+        async def list_all_tickets(limit: int = 200):
+            limit = max(1, min(limit, 1000))
+            tickets = await asyncio.to_thread(reservation.list_tickets, cfg.db_path, limit)
+            now = time.time()
+            return {"tickets": [reservation.public_view(t, now) for t in tickets],
+                    "occupancy": reservation.occupancy(cfg.db_path)}
+
+        @app.post("/tickets/{request_no}/claim")
+        async def claim_ticket(request_no: str):
+            """Claim an assigned seat and start the preloaded PTY exercise.
+
+            Idempotent: while the start is underway a resend reports
+            ``starting`` with the same session id once attached; afterwards it
+            returns the same session id (``running``) or the definitive
+            failure (``failed``).
+            """
+            try:
+                ticket = await asyncio.to_thread(
+                    reservation.claim, cfg.db_path, request_no,
+                    cfg.seat_starting_grace)
+            except reservation.SeatError as exc:
+                raise _seat_error(exc)
+            if ticket["state"] in (reservation.STARTING,):
+                # We are the process that just won the claim (or a resend
+                # landing while another start is in progress): drive the start.
+                result = await hub.create_session_for_ticket(ticket)
+                if isinstance(result, str):
+                    # Definitive failure: mark_failed was already applied
+                    # inside the helper for spawn errors.  A resend later
+                    # returns the terminal ticket (200); the first response
+                    # carries the error.
+                    latest = reservation.get_by_id(cfg.db_path, ticket["ticket_id"])
+                    failure = (latest or {}).get("failure") or result
+                    raise HTTPException(500, detail={"error": "start_failed",
+                                                     "message": failure})
+                latest = reservation.get_by_id(cfg.db_path, ticket["ticket_id"])
+                view = reservation.public_view(latest or ticket)
+                view.update({"ws_url": result["ws_url"],
+                             "daemon_pid": result.get("daemon_pid"),
+                             "status": result.get("status")})
+                return view
+            # Idempotent resend after the start already progressed.
+            view = reservation.public_view(ticket)
+            if ticket["session_id"]:
+                view["ws_url"] = f"/ws/{ticket['session_id']}"
+            return view
+
+        @app.post("/tickets/{request_no}/cancel")
+        async def cancel_ticket(request_no: str):
+            try:
+                ticket = await asyncio.to_thread(reservation.cancel, cfg.db_path,
+                                                 request_no)
+            except reservation.SeatError as exc:
+                raise _seat_error(exc)
+            return reservation.public_view(ticket)
 
     @app.post("/sessions")
     async def create_session(body: dict | None = None):
         body = body or {}
-        session_id = new_id()
-        secret = new_id()[:16]
-        token = new_id()
-        catalog.add_session(cfg.db_path, session_id, token,
-                            cfg.socket_path(session_id), secret)
-        try:
-            pid = supervisor.spawn(cfg, session_id, secret, token, start_new=True)
-        except Exception as exc:
-            catalog.remove_session(cfg.db_path, session_id)
-            raise HTTPException(500, f"daemon start failed: {exc}")
-        be = await hub.connect_backend(session_id)
-        status = be.status if be is not None else hub.state(session_id)
-        return JSONResponse({
-            "session_id": session_id,
-            "ws_url": f"/ws/{session_id}",
-            "daemon_pid": pid,
-            "status": status,
-        }, status_code=201)
+        if cfg.seat_mode:
+            # The direct interface is subject to the same limit: it only
+            # completes a start for a ticket that already holds a seat.
+            request_no = body.get("request_no")
+            if not isinstance(request_no, str) or not request_no.strip():
+                raise HTTPException(
+                    403, detail={"error": "seat_required",
+                                 "message": "seat mode is enabled; enrol via "
+                                            "POST /tickets and claim a seat first"})
+            try:
+                ticket = await asyncio.to_thread(
+                    reservation.claim, cfg.db_path, request_no.strip(),
+                    cfg.seat_starting_grace)
+            except reservation.SeatError as exc:
+                raise _seat_error(exc)
+            result = await hub.create_session_for_ticket(ticket)
+            if isinstance(result, str):
+                latest = reservation.get_by_id(cfg.db_path, ticket["ticket_id"])
+                raise HTTPException(
+                    500, detail={"error": "start_failed",
+                                 "message": latest.get("failure") if latest else result})
+            return JSONResponse(result, status_code=201)
+        return JSONResponse(await hub._spawn_new_session(), status_code=201)
 
     @app.get("/sessions")
     async def list_sessions():
@@ -738,6 +1132,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 result = reply.get("result")
             except Exception:
                 result = "unreachable"
+        # The active end entrypoint must advance the queue just like a natural
+        # exit.  The row may already be finished via the daemon's 'final'
+        # event; mark_finished is idempotent.  Do this while the catalogue
+        # row still exists so later sweeps can reconcile on state.json too.
+        if cfg.seat_mode:
+            await asyncio.to_thread(reservation.mark_finished, cfg.db_path, session_id)
         catalog.remove_session(cfg.db_path, session_id)
         if be is not None:
             await be.close()
@@ -761,14 +1161,35 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8700)
     parser.add_argument("--home")
+    parser.add_argument("--seat-mode", action="store_true",
+                        help="enable practice-seat reservations for this home")
+    parser.add_argument("--seat-count", type=int, default=None,
+                        help="total number of practice seats (seat mode)")
+    parser.add_argument("--seat-claim-timeout", type=float, default=None,
+                        help="seconds a ready ticket waits to be claimed")
+    parser.add_argument("--seat-sweep-interval", type=float, default=None)
+    parser.add_argument("--seat-starting-grace", type=float, default=None)
     args = parser.parse_args(argv)
     overrides = {"home": args.home} if args.home else {}
+    if args.seat_mode:
+        overrides["seat_mode"] = True
+    for key in ("seat_count", "seat_claim_timeout", "seat_sweep_interval",
+                "seat_starting_grace"):
+        value = getattr(args, key)
+        if value is not None:
+            overrides[key] = value
     cfg = config.load(args.config, overrides)
     logging.basicConfig(
         level=getattr(logging, cfg.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    app = create_app(cfg)
+    try:
+        app = create_app(cfg)
+    except reservation.SeatError as exc:
+        # All control processes on one service directory must share the same
+        # pinned seat configuration; refuse rather than corrupt the pool.
+        log.error("refusing to start (%s): %s", exc.code, exc.message)
+        return 2
     uvicorn.run(app, host=args.host, port=args.port, log_level=cfg.log_level.lower())
     return 0
 

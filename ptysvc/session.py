@@ -598,8 +598,6 @@ class Session:
                 # needed) before any await, so a concurrently finishing input
                 # write can never be reported to an already-gone gateway.
                 self.peers.pop(peer.conn, None)
-                if self.owner_conn == peer.conn:
-                    self._revoke_owner("owner_disconnected")
                 peer.close()
                 self._recompute_presence()
             else:

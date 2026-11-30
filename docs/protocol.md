@@ -12,12 +12,19 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `POST` | `/sessions` | 新建会话（守护进程 + 练习进程），返回 `session_id`、`ws_url` |
+| `POST` | `/sessions` | 新建会话（守护进程 + 练习进程），返回 `session_id`、`ws_url`；席位模式下须带有效票的 `request_no`，受同一席位限制 |
 | `GET` | `/sessions` | 列出会话（含状态文件中的 state/end/final_offset/exit） |
 | `GET` | `/sessions/{id}` | 实时状态（优先向 daemon 查询，失败时回退到 state.json） |
 | `GET` | `/sessions/{id}/inputs` | 输入日志汇总；`?client=<id>` 返回该客户端的逐序号结果 |
-| `DELETE` | `/sessions/{id}` | 经 daemon 结束练习进程（受 PID 复用保护），然后移除目录 |
-| `GET` | `/healthz` | 进程存活 |
+| `DELETE` | `/sessions/{id}` | 经 daemon 结束练习进程（受 PID 复用保护），然后移除目录；席位模式下同时释放票席位并推进队列 |
+| `POST` | `/tickets` | 席位报名，body `{"request_no": ...}`；同号重送返回原票 |
+| `GET` | `/tickets/{request_no}` | 查票（含全部状态；待领取带 `deadline`） |
+| `GET` | `/tickets` | 列出票与当前席位占用 `occupancy` |
+| `POST` | `/tickets/{request_no}/claim` | 领取席位并启动唯一一个练习；重送幂等 |
+| `POST` | `/tickets/{request_no}/cancel` | 取消等待/待领取票（待领取取消即转交席位） |
+| `GET` | `/healthz` | 进程存活；席位模式下附 `seats` 占用快照 |
+
+席位预约的完整状态机、错误码与恢复语义见 [`reservation.md`](reservation.md)。
 
 `GET /sessions/{id}/inputs?client=X` 的返回：
 

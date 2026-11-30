@@ -5,6 +5,11 @@
 进程（session daemon）持有 PTY 与练习进程，因此 HTTP/WebSocket 控制服务可以随意
 重启、强杀、甚至同机多开，练习程序与输出采集都不受影响。
 
+另有**练习席位预约**模式（按服务目录启用）：学员用请求号报名排队，排到席位后在
+领取时限内确认，确认后才启动一个预置 PTY 练习；席位总数与领取时限由同一服务目录
+的配置钉住，同机多个控制进程共享，超时/退出自动把席位交给队首。接口说明见
+[`docs/reservation.md`](docs/reservation.md)。
+
 ```
                     ┌──────────────────────────┐
   浏览器/客户端 ──WS──│ control 服务 (FastAPI)    │
@@ -60,10 +65,36 @@ WebSocket 最小交互：
 完整协议见 [`docs/protocol.md`](docs/protocol.md)，验收项与实现的对应关系见
 [`docs/design.md`](docs/design.md)。
 
+## 练习席位预约（席位模式）
+
+在新的服务目录上启用；同机所有控制进程必须使用相同席位配置（配置钉在目录库中，
+不一致的进程拒绝启动）：
+
+```bash
+.venv/bin/python -m ptysvc.control --home /var/tmp/ptysvc-train --port 8700 \
+    --seat-mode --seat-count 8 --seat-claim-timeout 60
+
+# 1) 学员用请求号报名（同号重送返回原票；按服务端接受顺序排队）
+curl -s -XPOST localhost:8700/tickets -d '{"request_no":"stu-42"}'
+# 2) 查票：waiting 等待 / ready 待领取(带 deadline) / starting / running / 终态
+curl -s localhost:8700/tickets/stu-42
+# 3) 时限内领取：启动唯一一个预置练习，返回 session_id 与 ws_url；重送幂等
+curl -s -XPOST localhost:8700/tickets/stu-42/claim
+# 排队或待领取阶段可取消；待领取超时席位自动交给下一位
+curl -s -XPOST localhost:8700/tickets/stu-42/cancel
+```
+
+票状态 `waiting → ready → starting → running → finished`，终态还有 `expired`、
+`cancelled`、`failed`；只有 `ready`/`starting`/`running` 占席。练习退出并读尽尾部
+输出、或走主动结束入口后席位自动释放并推进队列；暂时连不上 daemon、结束请求已发
+或 HTTP 响应丢失都不会提前放出席位。控制进程在领取到就绪之间被强杀，恢复后会继续
+处理同一张票，不会启动第二个练习，也不会永久卡住席位。完整接口与错误码见
+[`docs/reservation.md`](docs/reservation.md)。
+
 ## 可复跑验证
 
 ```bash
-.venv/bin/python -m pytest tests/ -v          # 25 个用例：单元 + 端到端，约 80 秒
+.venv/bin/python -m pytest tests/ -v          # 48 个用例：单元 + 端到端，约 100 秒
 .venv/bin/python scripts/demo.py               # 人工演示：中文半个字符 / 快速交权 / 慢订阅者
 ```
 
@@ -85,6 +116,20 @@ WebSocket 最小交互：
 | 慢旁观者不阻塞练习程序和其他客户端 | `test_slow_subscriber_is_isolated` |
 | 同机多个控制进程共享会话 | `test_two_control_processes_share_session` |
 | 结果未知不重放、日志重放 | `test_journal_replay_marks_dangling_intent_unknown` |
+
+席位预约（`tests/test_reservation.py` 端到端 + `tests/test_reservation_units.py` 单元）：
+
+| 验收项 | 用例 |
+| --- | --- |
+| 同号报名返回原票、按服务端顺序发席、等待票无时限 | `test_enroll_idempotent_and_queue_order`、`test_seats_assigned_in_enrolment_order` |
+| 等待/待领取可取消，取消待领取即把席位转交队首 | `test_cancel_rules_and_promotion` |
+| 待领取到期失效且自动转交（无人轮询也持续分配） | `test_expired_ticket_releases_to_next_in_queue`、`test_claim_expiry_promotes_next_in_order` |
+| 领取只启动一个练习，重送返回同一会话/明确失败 | `test_claim_starts_one_session_and_exit_releases_seat`、`test_claim_is_idempotent_and_running_ticket_holds_seat` |
+| 两个控制进程同时处理最后一个空席不超额 | `test_two_control_processes_race_last_seat`、`test_concurrent_claims_on_last_seat_single_winner`、`test_concurrent_enrolment_never_overallocates` |
+| 启动期间控制进程被强杀，恢复后续处理且不启第二个、不卡席位 | `test_recovery_after_control_kill_during_start`、`test_recovery_starts_once_when_session_never_attached`、`test_sweep_reports_stuck_starting_only_after_grace` |
+| 启动明确失败释放席位；daemon 暂时不可达不提前放席 | `test_start_failure_releases_seat`、`test_unreachable_daemon_keeps_seat` |
+| 直接创建接口受同一席位限制，已分配会话沿用原 WS 协议 | `test_direct_create_requires_seat`、`test_claim_starts_one_session_and_exit_releases_seat` |
+| 报名顺序/领取结果/占席跨重启保留，配置不一致拒绝启动 | `test_config_pinned_and_state_survives_restart`、`test_config_mismatch_is_rejected` |
 
 ## 关键设计取舍
 
@@ -135,12 +180,18 @@ PTY”的帧在交权后必然被拒（`stale_owner`）。已经写入的帧不�
 | `sigkill_grace` | 3 s | SIGTERM 后升级 SIGKILL 的等待 |
 | `drain_timeout` | 5 s | 进程退出后读尽 PTY 的上限 |
 | `flood_lines` / `flood_bytes` | 4000 / 8000 | 练习程序 `flood` 命令的输出量 |
+| `seat_mode` | 关 | 启用练习席位预约（按服务目录钉住） |
+| `seat_count` | 1 | 练习席位总数 |
+| `seat_claim_timeout` | 30 s | 待领取票的领取时限 |
+| `seat_sweep_interval` | 0.25 s | 后台分配/巡检节拍 |
+| `seat_starting_grace` | 15 s | “启动中”票判定前序控制进程失联的宽限 |
 
 ## 目录
 
 ```
 ptysvc/
   control.py      HTTP API + WebSocket 网关（可多开、可强杀）
+  reservation.py  席位/票的持久状态机（SQLite 串行事务，跨进程共享）
   daemon.py       会话守护进程入口（exec 独立解释器）
   supervisor.py   启动/信号/一次性后端连接；pid 复用防护
   session.py      PTY、环形缓冲、输出扇出、输入权、输入日志
@@ -152,5 +203,5 @@ ptysvc/
   util.py         小工具
 tests/            pytest 端到端验收
 scripts/demo.py   人工可观察的演示脚本
-docs/             协议与设计说明
+docs/             协议、席位预约与设计说明
 ```

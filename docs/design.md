@@ -98,6 +98,34 @@ SQLite 目录库（只读/写入登记）     uid 保护的 AF_UNIX socket
 字节流（含 ANSI 转义），窗口大小只影响 PTY 的 `TIOCSWINSZ`（即子进程看到的
 尺寸），不影响输出的字节内容——这正好满足“不因窗口大小不同改字节”。
 
+## 练习席位预约（席位模式）
+
+席位与票的权威状态全部放在共享 SQLite（WAL），控制进程是无状态执行者；
+`ptysvc/reservation.py` 把每一次状态变化放进一个 `BEGIN IMMEDIATE` 事务，
+同机多进程靠数据库写锁天然串行，因此“两个控制进程同时抢最后一个空席”不可能
+双发。
+
+* **顺序即裁决。** 报名时取 `MAX(position)+1`；发席只数 `ready/starting/running`
+  的占席数，在同一事务内把最早的 `waiting` 票改成 `ready` 并写 `deadline`。
+  等待票没有时限；只有 `ready` 票带截止时间，领取时限从**发放席位**那一刻起算。
+* **领取是一次幂等状态迁移。** `claim` 只把 `ready` 改成 `starting` 并落
+  `recover_after`；会话号随后 `attach_session`，daemon 确认就绪才 `mark_running`。
+  重落在 `starting/running/finished/failed` 的领取直接回原票（同会话号或明确
+  失败），因此一次领取最多启动一个练习，丢失 HTTP 响应后重送也安全。
+* **只有持久终态才放席。** 自然退出读尽尾部（daemon `final`）、主动结束
+  （`DELETE`）走同一 `mark_finished`；明确启动失败走 `mark_failed`。临时连不上
+  daemon、只发了结束请求、响应丢失都不改票态，席位保留。运行中票由巡检周期性
+  对照 `state.json` 复核，覆盖无人挂 WebSocket 时的退出。
+* **强杀可恢复且不重复启动。** 控制进程在领取到就绪之间死亡会留下 `starting`
+  票；新进程的巡检超过 `seat_starting_grace` 后接管：已有会话号就只重连/以
+  `start_new=False` 拉起 daemon（绝不二次 spawn 练习），没有会话号（落库前死亡）
+  才补做这唯一一次启动；确认失败则 `failed` 放席，席位不会永久卡住。
+* **配置属于服务目录。** 首个进程把 `seat_mode/seat_count/claim_timeout` 钉入
+  `seat_config` 表；之后配置不同的进程直接拒绝启动，保证所有控制进程对同一席位
+  池认知一致。未启用时原有接口与协议完全不变。
+* **后台持续分配。** 每个在线控制进程都跑巡检循环（默认 0.25s）：过期 → 发席 →
+  故障恢复 → 运行态复核，因此即使没有任何学员查票，超时席位也会自动转交。
+
 ## 已知边界
 
 * 一个会话只有一个输入权持有者，旁观者永远不能写（即使持有者空闲）。
