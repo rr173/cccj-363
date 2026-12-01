@@ -23,8 +23,17 @@
 | `POST` | `/tickets/{request_no}/claim` | 领取席位并启动唯一一个练习；重送幂等 |
 | `POST` | `/tickets/{request_no}/cancel` | 取消等待/待领取票（待领取取消即转交席位） |
 | `GET` | `/healthz` | 进程存活；席位模式下附 `seats` 占用快照 |
+| `GET` | `/recordings` | （讲师）列出所有会话的录制状态 |
+| `GET` | `/recordings/{id}` | （讲师）单场录制状态 + 链接 + 屏蔽 |
+| `POST` | `/recordings/{id}/links` | （讲师）对可发布录制签发非空区间只读链接 |
+| `GET` | `/recordings/{id}/links` | （讲师）列出该场全部链接 |
+| `POST` | `/recordings/{id}/redactions` | （讲师）追加永久屏蔽区间（可重叠） |
+| `GET` | `/recordings/{id}/redactions` | （讲师）列出该场全部屏蔽 |
+| `DELETE` | `/replay/{token}` | （讲师）撤回一条链接（仅影响该链接，幂等） |
+| `GET` | `/replay/{token}` | 链接自持说明（无需讲师凭据） |
+| `GET` | `/replay/{token}/pages` | 链接持有人分页读取，`?offset=&max_bytes=`，逐段区分 data/gap/redaction |
 
-席位预约的完整状态机、错误码与恢复语义见 [`reservation.md`](reservation.md)。
+录制生命周期、链接/屏蔽/分页语义与错误码见 [`replay.md`](replay.md)。
 
 `GET /sessions/{id}/inputs?client=X` 的返回：
 

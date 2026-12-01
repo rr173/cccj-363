@@ -32,6 +32,12 @@
                     └──────────────────────────┘
 ```
 
+另有**录制与课后讲评回放**（可选，默认关闭，见 [`docs/replay.md`](docs/replay.md)）：
+守护进程把 PTY 原始字节按绝对偏移独立落盘（与在线环形缓冲互不影响），讲师用
+部署配置的凭据查看录制状态、按非空字节区间签发独立只读链接、追加永久屏蔽；
+学员仅凭链接 token 分页读取，页面逐段区分原始字节、未录到的缺段与屏蔽段。
+未开启回放时，所有原有接口与协议保持不变。
+
 ## 快速开始
 
 ```bash
@@ -131,6 +137,21 @@ curl -s -XPOST localhost:8700/tickets/stu-42/cancel
 | 直接创建接口受同一席位限制，已分配会话沿用原 WS 协议 | `test_direct_create_requires_seat`、`test_claim_starts_one_session_and_exit_releases_seat` |
 | 报名顺序/领取结果/占席跨重启保留，配置不一致拒绝启动 | `test_config_pinned_and_state_survives_restart`、`test_config_mismatch_is_rejected` |
 
+录制与回放（`tests/test_replay.py` 端到端 + `tests/test_recording_units.py` 单元）：
+
+| 验收项 | 用例 |
+| --- | --- |
+| 配置开启录制；在线环形缓冲淘汰后录制仍完整保留整条输出（两条数据路径独立） | `test_recording_survives_ring_eviction` |
+| 链接需讲师凭据且仅可对可发布录制签发非空区间；token 即授权 | `test_links_require_credentials_and_publishable` |
+| 分页用原始绝对偏移、受服务端页上限约束、不能越出链接区间、连续推进 | `test_paging_absolute_offsets_and_server_page_cap` |
+| 永久屏蔽对现有/未来链接生效、可重叠、优先于缺段、跨控制进程与旧分页位置仍可见 | `test_redaction_is_permanent_and_visible_after_restart` |
+| 撤回只影响对应链接，其它链接照常 | `test_revoke_only_affects_its_link` |
+| 一个进程签发的链接可由另一个控制进程读页，偏移不变 | `test_cross_process_link_and_paging` |
+| 超出保留预算的字节成为显式缺段，不跳过、不计为数据，屏蔽可覆盖缺段 | `test_budget_eviction_becomes_explicit_gap` |
+| 存储跟不上/故障只产生缺段，不阻塞练习且不无限堆积 | `test_storage_backlog_gaps_never_block` |
+| 守护进程在尾部确认前消失 → 录制 `interrupted`，不可发布 | `test_daemon_death_before_final_marks_interrupted` |
+| 关闭回放时原接口与 WS 协议不变、无录制目录、无回放路由 | `test_disabled_playback_keeps_original_protocol` |
+
 ## 关键设计取舍
 
 **字节偏移，不做文本切分。** 环形缓冲只保存 PTY `read()` 拿到的原始字节，
@@ -164,6 +185,20 @@ PTY”的帧在交权后必然被拒（`stale_owner`）。已经写入的帧不�
 `{"type":"gap"}`，随后从最早可用字节继续。WebSocket 侧每个客户端有独立的读取
 协程与有界发送队列，慢连接只拖慢自己。
 
+**录制独立于在线窗口，且永不反压。** 录制是守护进程内的第二条数据路径：PTY
+`read()` 到的每个字节按绝对偏移交给一个有界队列，由专门的工作线程写入长度前缀
+段文件；在线环形缓冲是否淘汰与录制完全无关。事件循环只做入队，磁盘慢或故障都
+不会阻塞 PTY 读取、练习进程或旁观。队列满或存储故障时，受影响字节被显式记为
+缺段而不是无限堆积；每场还有 `recording_budget_bytes` 保留预算，超预算的最旧
+段被删除并记为 `budget_eviction` 缺段。只有在真正读尽 PTY 尾部、清单能用
+“已保存段 + 显式缺段”交代整个 `[0, final_offset)` 时录制才是 `complete` 可发布；
+守护进程在确认之前消失则标 `interrupted`，绝不把终点未知的录制当成完整回放。
+
+**回放的屏蔽是落库后每次现算的。** 链接、撤回、屏蔽都在共享 SQLite 中，分页请求
+不缓存任何有效状态：读页时重新读取当前屏蔽集合，按“屏蔽 > 缺段 > 数据”分类，
+因此追加屏蔽或撤回链接后，换控制进程、沿用旧分页位置的下一次请求立即看到新状态；
+在途的一页仍是一次一致快照。
+
 ## 配置
 
 `ptysvc/config.py` 中可通过 JSON 文件或 `PTYSVC_*` 环境变量覆盖，常用项：
@@ -185,23 +220,38 @@ PTY”的帧在交权后必然被拒（`stale_owner`）。已经写入的帧不�
 | `seat_claim_timeout` | 30 s | 待领取票的领取时限 |
 | `seat_sweep_interval` | 0.25 s | 后台分配/巡检节拍 |
 | `seat_starting_grace` | 15 s | “启动中”票判定前序控制进程失联的宽限 |
+| `recording_enabled` | 关 | 为新练习开启独立的原始字节落盘录制（与在线环形缓冲互不影响） |
+| `recording_budget_bytes` | 64 MiB | 每场录制保留字节预算，超出按最旧字节淘汰并记为缺段 |
+| `recording_queue_bytes` | 8 MiB | 录制交接队列字节上限，满则记缺段，不阻塞练习/旁观 |
+| `recording_fsync_interval` | 1.0 s | 录制段文件 fsync 节流间隔 |
+| `playback_enabled` | 关 | 挂载回放 HTTP 面（状态/链接/屏蔽/读页） |
+| `instructor_user` / `instructor_password` | `instructor` / 未设置 | 回放面讲师 Basic 凭据（启用回放必须设置口令） |
+| `playback_page_max` | 64 KiB | 回放单页服务端字节上限 |
 
 ## 目录
 
 ```
 ptysvc/
-  control.py      HTTP API + WebSocket 网关（可多开、可强杀）
-  reservation.py  席位/票的持久状态机（SQLite 串行事务，跨进程共享）
-  daemon.py       会话守护进程入口（exec 独立解释器）
-  supervisor.py   启动/信号/一次性后端连接；pid 复用防护
-  session.py      PTY、环形缓冲、输出扇出、输入权、输入日志
-  proc.py         PTY 创建、fork+exec、pidfd、subreaper
-  ring.py         有界字节环形缓冲
-  frames.py       增量行解析（供 history 接口）
-  journal.py      输入日志的写入与重放
-  config.py       配置与路径
-  util.py         小工具
-tests/            pytest 端到端验收
-scripts/demo.py   人工可观察的演示脚本
-docs/             协议、席位预约与设计说明
+  control.py        HTTP API + WebSocket 网关（可多开、可强杀），含回放路由
+  reservation.py    席位/票的持久状态机（SQLite 串行事务，跨进程共享）
+  playback.py       回放链接与永久屏蔽的持久存储（SQLite）
+  recorder.py       守护进程内的原始字节落盘录制（工作线程 + 有界队列 + 预算）
+  replay_reader.py  录制清单/段文件的只读回放读取与缺段判定
+  page.py           单页字节分类（data / gap / redaction）与分页裁切
+  daemon.py         会话守护进程入口（exec 独立解释器）
+  supervisor.py     启动/信号/一次性后端连接；pid 复用防护
+  session.py        PTY、环形缓冲、输出扇出、输入权、输入日志、录制接线
+  proc.py           PTY 创建、fork+exec、pidfd、subreaper
+  ring.py           有界字节环形缓冲（在线旁观，独立于录制）
+  frames.py         增量行解析（供 history 接口）
+  journal.py        输入日志的写入与重放
+  config.py         配置与路径
+  util.py           小工具
+tests/              pytest 端到端验收 + 纯逻辑单元测试
+scripts/demo.py     人工可观察的演示脚本
+docs/               协议、席位预约、回放接口与设计说明
 ```
+
+每场会话的录制文件位于 `sessions/<id>/recording/`：`recording.json`
+为清单（状态、已保存段、缺段、最终偏移、退出信息），`seg-*.log` 为
+长度前缀的原始字节段文件。

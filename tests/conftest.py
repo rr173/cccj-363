@@ -146,6 +146,84 @@ def control(tmp_path):
     cleanup_daemons(home)
 
 
+INSTRUCTOR_USER = "trainer"
+INSTRUCTOR_PASSWORD = "coach-secret-123"
+
+
+def replay_config(home: str, **overrides) -> config_mod.Config:
+    params = dict(
+        home=home,
+        recording_enabled=True,
+        playback_enabled=True,
+        instructor_user=INSTRUCTOR_USER,
+        instructor_password=INSTRUCTOR_PASSWORD,
+        playback_page_max=4096,
+        recording_fsync_interval=0.0,
+        # Generous hand-off queue: normal tests must not drop bytes; the
+        # dedicated backlog test overrides this to force bounded-queue gaps.
+        recording_queue_bytes=64 * 1024 * 1024,
+        # Small live ring so tests genuinely exercise ring eviction while the
+        # independent recorder (default 64 MiB budget) keeps the whole stream.
+        ring_capacity=16 * 1024,
+        # Keep floods modest (~256 KB) so replay tests stay fast while still
+        # dwarfing the 16 KB live ring by ~16x.
+        flood_lines=32,
+        flood_bytes=8192,
+    )
+    params.update(overrides)
+    return config_mod.Config(**params)
+
+
+@pytest.fixture
+def replay_control(tmp_path):
+    """In-process control service with recording + playback enabled."""
+    home = str(tmp_path / "home")
+    os.makedirs(home)
+    cfg = replay_config(home)
+    app = control_mod.create_app(cfg)
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                           log_level="warning"))
+    import threading
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200:
+                break
+        except httpx.HTTPError:
+            time.sleep(0.05)
+    handle = ControlHandle(home=home, port=port, server=server, thread=thread)
+    handle.instructor_auth = (INSTRUCTOR_USER, INSTRUCTOR_PASSWORD)
+    yield handle
+    server.should_exit = True
+    thread.join(timeout=10)
+    cleanup_daemons(home)
+
+
+class ReplayControlProcess(ControlProcess):
+    """A separate killable control process with recording + playback on."""
+
+    def __init__(self, home: str, env: dict | None = None):
+        extra = {
+            "PTYSVC_RECORDING_ENABLED": "1",
+            "PTYSVC_PLAYBACK_ENABLED": "1",
+            "PTYSVC_INSTRUCTOR_USER": INSTRUCTOR_USER,
+            "PTYSVC_INSTRUCTOR_PASSWORD": INSTRUCTOR_PASSWORD,
+            "PTYSVC_PLAYBACK_PAGE_MAX": "4096",
+            "PTYSVC_RECORDING_FSYNC_INTERVAL": "0",
+            "PTYSVC_RING_BYTES": str(16 * 1024),
+            "PTYSVC_FLOOD_LINES": "32",
+            "PTYSVC_FLOOD_BYTES": "8192",
+        }
+        if env:
+            extra.update(env)
+        super().__init__(home, env=extra)
+        self.instructor_auth = (INSTRUCTOR_USER, INSTRUCTOR_PASSWORD)
+
+
 def _seat_env(seat_count: int, claim_timeout: float,
               sweep_interval: float, starting_grace: float) -> dict:
     return {

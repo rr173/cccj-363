@@ -56,6 +56,19 @@ class Config:
     # housekeeping
     idle_after_exit: float = 3600.0
     log_level: str = "INFO"
+    # durable raw-byte recording for post-practice playback
+    recording_enabled: bool = False
+    recording_budget_bytes: int = 64 * 1024 * 1024
+    recording_queue_bytes: int = 8 * 1024 * 1024
+    recording_fsync_interval: float = 1.0
+    # Drill/test knob: declare later bytes as explicit gaps after N durable
+    # bytes, simulating storage that cannot keep up. 0 disables it.
+    recording_fail_after_bytes: int = 0
+    # playback HTTP surface (links, redaction); credentials are deployment config
+    playback_enabled: bool = False
+    instructor_user: str = "instructor"
+    instructor_password: str | None = None
+    playback_page_max: int = 64 * 1024
     # practice-seat reservations (only active when seat_mode is enabled)
     seat_mode: bool = False
     seat_count: int = 1
@@ -74,6 +87,14 @@ class Config:
             raise ValueError("seat_claim_timeout must be positive")
         if self.seat_sweep_interval <= 0 or self.seat_starting_grace <= 0:
             raise ValueError("seat sweep/grace intervals must be positive")
+        if self.recording_budget_bytes < 1:
+            raise ValueError("recording_budget_bytes must be positive")
+        if self.recording_queue_bytes < 1:
+            raise ValueError("recording_queue_bytes must be positive")
+        if self.recording_fsync_interval < 0:
+            raise ValueError("recording_fsync_interval must be non-negative")
+        if self.playback_page_max < 1:
+            raise ValueError("playback_page_max must be positive")
         self._socket_dir = self._resolve_socket_dir()
 
     def _resolve_socket_dir(self) -> str:
@@ -114,6 +135,12 @@ class Config:
     def journal_path(self, session_id: str) -> str:
         return os.path.join(self.session_dir(session_id), "inputs.jsonl")
 
+    def recording_dir(self, session_id: str) -> str:
+        return os.path.join(self.session_dir(session_id), "recording")
+
+    def recording_state_path(self, session_id: str) -> str:
+        return os.path.join(self.recording_dir(session_id), "recording.json")
+
     def state_path(self, session_id: str) -> str:
         return os.path.join(self.session_dir(session_id), "state.json")
 
@@ -153,6 +180,15 @@ _ENV_MAP = {
     "PTYSVC_SEAT_CLAIM_TIMEOUT": ("seat_claim_timeout", float),
     "PTYSVC_SEAT_SWEEP_INTERVAL": ("seat_sweep_interval", float),
     "PTYSVC_SEAT_STARTING_GRACE": ("seat_starting_grace", float),
+    "PTYSVC_RECORDING_ENABLED": ("recording_enabled", lambda v: str(v).lower() in ("1", "true", "yes", "on")),
+    "PTYSVC_RECORDING_BUDGET": ("recording_budget_bytes", int),
+    "PTYSVC_RECORDING_QUEUE_BYTES": ("recording_queue_bytes", int),
+    "PTYSVC_RECORDING_FSYNC_INTERVAL": ("recording_fsync_interval", float),
+    "PTYSVC_RECORDING_FAIL_AFTER": ("recording_fail_after_bytes", int),
+    "PTYSVC_PLAYBACK_ENABLED": ("playback_enabled", lambda v: str(v).lower() in ("1", "true", "yes", "on")),
+    "PTYSVC_INSTRUCTOR_USER": ("instructor_user", str),
+    "PTYSVC_INSTRUCTOR_PASSWORD": ("instructor_password", str),
+    "PTYSVC_PLAYBACK_PAGE_MAX": ("playback_page_max", int),
 }
 
 

@@ -39,16 +39,20 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
-from . import catalog, journal, proto, reservation, supervisor
+from . import catalog, journal, playback, page as page_mod, proto, replay_reader, reservation, supervisor
 from . import config
+from . import recorder as recorder_mod
 from .config import Config, read_json
 from .supervisor import BackendError
 from .util import new_id
@@ -56,6 +60,107 @@ from .util import new_id
 log = logging.getLogger("ptysvc.control")
 
 OUT_FRAME = struct.Struct(">Q")
+
+
+class ReplayPageError(Exception):
+    """Carries an HTTP status out of the blocking page builder."""
+
+    def __init__(self, status: int, code: str, message: str, extra: dict | None = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.extra = extra or {}
+
+
+def serve_replay_page(cfg: Config, db_path: str, token: str,
+                      requested_in: int | None, max_bytes: int | None) -> dict:
+    """Entirely synchronous page service: link lookup, validation and segment
+    reads.  Run via ``asyncio.to_thread`` so no blocking call touches the event
+    loop.  HTTP errors are raised as :class:`ReplayPageError`."""
+    link = playback.get_link(db_path, token)
+    if link is None:
+        raise ReplayPageError(404, "not_found", "no such replay link")
+    if link["state"] == playback.REVOKED:
+        raise ReplayPageError(410, "link_revoked", "this replay link was revoked")
+    # Validate the recording manifest exists and is well-formed before reading.
+    replay_reader.load_manifest(cfg.recording_state_path(link["session_id"]))
+    link_start, link_end = link["start"], link["end"]
+    requested = link_start if requested_in is None else requested_in
+    if not isinstance(requested, int) or requested < link_start or \
+            requested > link_end:
+        raise ReplayPageError(400, "bad_offset",
+                              "offset must be inside the link range",
+                              {"link_start": link_start, "link_end": link_end})
+    page_cap = cfg.playback_page_max
+    if max_bytes is not None:
+        if not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise ReplayPageError(400, "bad_max_bytes",
+                                  "max_bytes must be positive")
+        page_cap = min(page_cap, max_bytes)
+    redactions = playback.active_redaction_ranges(db_path, link["session_id"])
+    return build_replay_page(cfg, link, requested, page_cap, redactions)
+
+
+def build_replay_page(cfg: Config, link: dict, requested: int,
+                      page_cap: int, redaction_ranges: list[tuple[int, int]]) -> dict:
+    """Build one replay page.  Blocking: performs segment-file reads, so the
+    async endpoint runs this in a worker thread to keep the event loop free."""
+    link_start, link_end = link["start"], link["end"]
+    token = link["token"]
+    session_id = link["session_id"]
+    reader = replay_reader.RecordingReader(cfg, session_id)
+    manifest = reader.manifest
+    final_offset = int(manifest["final_offset"])
+    window_end = min(link_end, requested + page_cap)
+    # Classify against the exact durable chunks: a coarse segment window may
+    # contain a bounded-queue hole that must render as a gap, not data.
+    gap_reasons = {(int(g["a"]), int(g["b"])): str(g.get("why", "not_recorded"))
+                   for g in reader.gaps}
+    spans = page_mod.classify_window(
+        requested, window_end, reader.chunk_ranges(),
+        [(int(g["a"]), int(g["b"])) for g in reader.gaps],
+        redaction_ranges, gap_reasons=gap_reasons)
+    page_spans, next_offset = page_mod.cap_spans(spans, page_cap,
+                                                  at_offset=requested)
+
+    segments_out = []
+    data_bytes = 0
+    for span in page_spans:
+        if span["type"] == "data":
+            raw, abs_off = reader.read(span["start"], span["end"] - span["start"])
+            if abs_off != span["start"] or len(raw) != span["end"] - span["start"]:
+                # Manifest claimed saved bytes the segment files no longer hold:
+                # surface honestly as a gap rather than fabricating data.
+                segments_out.append({"type": "gap", "start": span["start"],
+                                     "end": span["end"],
+                                     "reason": "saved_bytes_unreadable"})
+                continue
+            segments_out.append({"type": "data", "start": span["start"],
+                                 "end": span["end"], "data": proto.b64e(raw)})
+            data_bytes += len(raw)
+        elif span["type"] == "redaction":
+            segments_out.append({"type": "redaction", "start": span["start"],
+                                 "end": span["end"], "reason": "redacted"})
+        else:
+            segments_out.append({"type": "gap", "start": span["start"],
+                                 "end": span["end"],
+                                 "reason": span.get("reason") or "not_recorded"})
+
+    return {
+        "token": token,
+        "session_id": session_id,
+        "link_range": [link_start, link_end],
+        "final_offset": final_offset,
+        "offset": requested,
+        "page_start": requested,
+        "page_end": page_spans[-1]["end"] if page_spans else requested,
+        "next_offset": next_offset,
+        "done": next_offset >= link_end,
+        "page_max": page_cap,
+        "data_bytes": data_bytes,
+        "segments": segments_out,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -909,6 +1014,12 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or Config()
     cfg.ensure_dirs()
     catalog.init(cfg.db_path)
+    if cfg.playback_enabled:
+        playback.init(cfg.db_path)
+        if not cfg.instructor_password:
+            raise RuntimeError(
+                "playback_enabled requires instructor_password "
+                "(PTYSVC_INSTRUCTOR_PASSWORD / config key)")
     seat_cfg = None
     if cfg.seat_mode:
         seat_cfg = reservation.init(
@@ -917,6 +1028,11 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                                    cfg.seat_claim_timeout),
         )
     hub = Hub(cfg)
+    # Dedicated pool for blocking playback reads (SQLite + segment files) so a
+    # gap-heavy, many-page replay cannot starve the shared default executor
+    # that the rest of the control service relies on.
+    playback_executor = ThreadPoolExecutor(
+        max_workers=8, thread_name_prefix="replay-io")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -926,6 +1042,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
             hub.seats.start()
         yield
         await hub.shutdown()
+        playback_executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(title="ptysvc", lifespan=lifespan)
     app.state.cfg = cfg
@@ -937,13 +1054,231 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     @app.get("/healthz")
     async def healthz():
         out = {"ok": True, "pid": os.getpid(), "home": cfg.home,
-               "sessions_open": len(hub.backends), "seat_mode": cfg.seat_mode}
+               "sessions_open": len(hub.backends), "seat_mode": cfg.seat_mode,
+               "playback_enabled": cfg.playback_enabled}
         if cfg.seat_mode:
             try:
                 out["seats"] = reservation.occupancy(cfg.db_path)
             except Exception:
                 pass
         return out
+
+    # ==================================================================
+    # Playback / replay HTTP surface (only mounted when playback is on)
+    # ==================================================================
+    instructor_scheme = HTTPBasic(auto_error=False)
+
+    def require_instructor(credentials: HTTPBasicCredentials | None = Depends(
+            instructor_scheme)) -> str:
+        import hmac
+
+        if not cfg.playback_enabled:
+            raise HTTPException(404, detail={"error": "playback_disabled",
+                                             "message": "playback is not enabled"})
+        ok = (
+            credentials is not None
+            and hmac.compare_digest(credentials.username, cfg.instructor_user)
+            and hmac.compare_digest(credentials.password or "",
+                                    cfg.instructor_password or "")
+        )
+        if not ok:
+            raise HTTPException(
+                401,
+                headers={"WWW-Authenticate": 'Basic realm="ptysvc-instructor"'},
+                detail={"error": "unauthorized",
+                        "message": "instructor credentials required"})
+        return credentials.username
+
+    def _manifest_path(session_id: str) -> str:
+        return os.path.join(cfg.recording_dir(session_id), "recording.json")
+
+    def _recording_manifest(session_id: str) -> dict:
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        try:
+            return replay_reader.load_manifest(_manifest_path(session_id))
+        except replay_reader.RecordingError as exc:
+            raise HTTPException(404, detail={"error": "recording_unavailable",
+                                             "message": str(exc)})
+
+    def _recording_public(manifest: dict) -> dict:
+        return {
+            "status": manifest.get("status"),
+            "publishable": manifest.get("status") == recorder_mod.COMPLETE,
+            "final_offset": manifest.get("final_offset"),
+            "total_end": manifest.get("total_end"),
+            "saved_until": manifest.get("saved_until"),
+            "bytes_saved": manifest.get("bytes_saved"),
+            "bytes_dropped": manifest.get("bytes_dropped"),
+            "budget_bytes": manifest.get("budget_bytes"),
+            "evicted_until": manifest.get("evicted_until"),
+            "interrupted_reason": manifest.get("interrupted_reason"),
+            "exit": manifest.get("exit"),
+            "gaps": manifest.get("gaps", []),
+            "segments": [{"start": s.get("start"), "end": s.get("end"),
+                          "file": s.get("file")}
+                         for s in manifest.get("segments", [])],
+            "updated_at": manifest.get("updated_at"),
+        }
+
+    def _publishable_manifest(session_id: str) -> dict:
+        manifest = _recording_manifest(session_id)
+        if not replay_reader.is_publishable(manifest):
+            raise HTTPException(
+                409, detail={"error": "not_publishable",
+                             "message": "recording is not a complete, finished "
+                                        "replay",
+                             "recording_status": manifest.get("status"),
+                             "interrupted_reason": manifest.get("interrupted_reason")})
+        return manifest
+
+    @app.get("/recordings")
+    async def list_recordings(_user: str = Depends(require_instructor)):
+        """Recording status for every known session (instructor only)."""
+        conn = catalog.connect(cfg.db_path, readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT session_id, created_at FROM sessions ORDER BY created_at DESC"
+            ).fetchall()
+        finally:
+            conn.close()
+        out = []
+        for sid, created_at in rows:
+            entry = {"session_id": sid, "created_at": created_at}
+            try:
+                manifest = replay_reader.load_manifest(
+                    cfg.recording_state_path(sid))
+                entry["recording"] = _recording_public(manifest)
+            except replay_reader.RecordingError as exc:
+                entry["recording"] = {"status": "unavailable", "error": str(exc)}
+            out.append(entry)
+        return {"recordings": out, "page_max": cfg.playback_page_max}
+
+    @app.get("/recordings/{session_id}")
+    async def recording_status(session_id: str,
+                               _user: str = Depends(require_instructor)):
+        manifest = _recording_manifest(session_id)
+        return {"session_id": session_id,
+                "recording": _recording_public(manifest),
+                "links": playback.list_links(cfg.db_path, session_id),
+                "redactions": playback.get_redactions(cfg.db_path, session_id),
+                "page_max": cfg.playback_page_max}
+
+    @app.post("/recordings/{session_id}/links")
+    async def create_replay_link(session_id: str, body: dict | None = None,
+                                 user: str = Depends(require_instructor)):
+        """Issue an independent, read-only link over a non-empty byte range."""
+        body = body or {}
+        manifest = _publishable_manifest(session_id)
+        final_offset = int(manifest["final_offset"])
+        try:
+            start = int(body["start"])
+            end = int(body["end"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, detail={"error": "bad_range",
+                                             "message": "start/end integers required"})
+        if start < 0 or end <= start or end > final_offset:
+            raise HTTPException(
+                400, detail={"error": "bad_range",
+                             "message": "need 0 <= start < end <= final_offset",
+                             "final_offset": final_offset})
+        note = body.get("note")
+        note = str(note)[:500] if note is not None else None
+        token = secrets.token_urlsafe(32)
+        link = playback.create_link(cfg.db_path, token, session_id, start, end,
+                                    user, note)
+        link["read_url"] = f"/replay/{token}/pages"
+        link["page_max"] = cfg.playback_page_max
+        return JSONResponse(link, status_code=201)
+
+    @app.get("/recordings/{session_id}/links")
+    async def list_replay_links(session_id: str,
+                                _user: str = Depends(require_instructor)):
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        return {"session_id": session_id,
+                "links": playback.list_links(cfg.db_path, session_id)}
+
+    @app.delete("/replay/{token}")
+    async def revoke_replay_link(token: str,
+                                 _user: str = Depends(require_instructor)):
+        link = playback.revoke_link(cfg.db_path, token)
+        if link is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such replay link"})
+        return {"revoked": token, "link": link}
+
+    @app.post("/recordings/{session_id}/redactions")
+    async def add_redaction(session_id: str, body: dict | None = None,
+                            user: str = Depends(require_instructor)):
+        """Append a permanent redaction range in original recording coordinates.
+
+        Overlapping ranges are allowed; the change is durable and applies to
+        every existing and future link of this recording on the next request,
+        regardless of which control process serves it.
+        """
+        body = body or {}
+        manifest = _publishable_manifest(session_id)
+        final_offset = int(manifest["final_offset"])
+        try:
+            start = int(body["start"])
+            end = int(body["end"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, detail={"error": "bad_range",
+                                             "message": "start/end integers required"})
+        if start < 0 or end <= start or end > final_offset:
+            raise HTTPException(
+                400, detail={"error": "bad_range",
+                             "message": "need 0 <= start < end <= final_offset",
+                             "final_offset": final_offset})
+        note = body.get("note")
+        note = str(note)[:500] if note is not None else None
+        redaction = playback.add_redaction(cfg.db_path, session_id, start, end,
+                                           user, note)
+        return JSONResponse(redaction, status_code=201)
+
+    @app.get("/recordings/{session_id}/redactions")
+    async def list_redactions(session_id: str,
+                              _user: str = Depends(require_instructor)):
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        return {"session_id": session_id,
+                "redactions": playback.get_redactions(cfg.db_path, session_id)}
+
+    @app.get("/replay/{token}/pages")
+    async def read_replay_page(token: str, offset: int | None = None,
+                               max_bytes: int | None = None):
+        """Read one page through a link using the link's own secret token.
+
+        No instructor credentials: possession of the unguessable token is the
+        only authority, and it is scoped to exactly one non-empty byte range.
+        Reads stay inside the link range and advance page by page.  Every
+        blocking SQLite/segment operation runs in a worker thread.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                playback_executor, serve_replay_page, cfg, cfg.db_path,
+                token, offset, max_bytes)
+        except ReplayPageError as exc:
+            detail = {"error": exc.code, "message": exc.message}
+            detail.update(exc.extra)
+            raise HTTPException(exc.status, detail=detail)
+
+    @app.get("/replay/{token}")
+    async def replay_link_info(token: str):
+        """Minimal self-description for a link holder (no instructor auth)."""
+        link = playback.get_link(cfg.db_path, token)
+        if link is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such replay link"})
+        return {"token": token, "session_id": link["session_id"],
+                "state": link["state"], "link_range": [link["start"], link["end"]],
+                "read_url": f"/replay/{token}/pages",
+                "page_max": cfg.playback_page_max}
 
     # -- practice-seat reservation API (only when seat mode is on) -----
     def _seat_error(exc: reservation.SeatError) -> HTTPException:
@@ -1169,13 +1504,33 @@ def main(argv: list[str] | None = None) -> int:
                         help="seconds a ready ticket waits to be claimed")
     parser.add_argument("--seat-sweep-interval", type=float, default=None)
     parser.add_argument("--seat-starting-grace", type=float, default=None)
+    parser.add_argument("--recording-enabled", action="store_true",
+                        help="durable raw-byte recording for new exercises")
+    parser.add_argument("--recording-budget", type=int, default=None,
+                        help="retained recording byte budget per session")
+    parser.add_argument("--playback-enabled", action="store_true",
+                        help="enable the instructor replay HTTP surface")
+    parser.add_argument("--instructor-user", default=None)
+    parser.add_argument("--instructor-password", default=None)
+    parser.add_argument("--playback-page-max", type=int, default=None)
     args = parser.parse_args(argv)
     overrides = {"home": args.home} if args.home else {}
     if args.seat_mode:
         overrides["seat_mode"] = True
-    for key in ("seat_count", "seat_claim_timeout", "seat_sweep_interval",
-                "seat_starting_grace"):
-        value = getattr(args, key)
+    if args.recording_enabled:
+        overrides["recording_enabled"] = True
+    if args.playback_enabled:
+        overrides["playback_enabled"] = True
+    for key, value in (
+        ("seat_count", args.seat_count),
+        ("seat_claim_timeout", args.seat_claim_timeout),
+        ("seat_sweep_interval", args.seat_sweep_interval),
+        ("seat_starting_grace", args.seat_starting_grace),
+        ("recording_budget_bytes", args.recording_budget),
+        ("instructor_user", args.instructor_user),
+        ("instructor_password", args.instructor_password),
+        ("playback_page_max", args.playback_page_max),
+    ):
         if value is not None:
             overrides[key] = value
     cfg = config.load(args.config, overrides)

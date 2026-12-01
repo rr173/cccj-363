@@ -37,6 +37,7 @@ import signal
 import time
 
 from . import proc, proto
+from . import recorder as recorder_mod
 from .config import save_json_atomic
 from .frames import LineParser
 from .ring import Ring
@@ -154,6 +155,17 @@ class Session:
         self.parser = LineParser()
         self.read_waiters: list[asyncio.Future] = []
 
+        # Durable raw-byte recording (separate from the live ring; enabled per
+        # deployment via configuration).  It never blocks this data path.
+        self.recorder: recorder_mod.Recorder | None = None
+        if getattr(cfg, "recording_enabled", False):
+            if start_new:
+                self.recorder = recorder_mod.Recorder(cfg, session_id)
+            else:
+                # A recreated daemon has no exercise and no PTY: rebuild the
+                # manifest view; anything never finalized is "interrupted".
+                self.recorder = recorder_mod.Recorder.resume(cfg, session_id)
+
         self.generation = 0
         self.owner_client: str | None = None
         self.owner_since = 0.0
@@ -235,6 +247,8 @@ class Session:
                          "state": "exited", "restored": True})
             return
         self._write_state()
+        if self.recorder is not None:
+            self.recorder.start()
         self.writer_task = self.loop.create_task(self._input_writer(), name="input-writer")
         self.tasks.add(self.writer_task)
         await self._spawn()
@@ -271,6 +285,10 @@ class Session:
             self.phase = "finalized"
             self.exit = {"exited": False, "exit_code": None, "signal": None, "error": self.failure}
             self.final_offset = 0
+            if self.recorder is not None:
+                # Nothing was ever read from a PTY; the empty range [0,0) is
+                # fully accounted for, so this is a complete (empty) recording.
+                self.recorder.finish(self.exit, 0)
             self._write_state()
             self._event({"ev": "final", "final_offset": 0, "exit": self.exit,
                          "start": 0, "state": "exited"})
@@ -325,6 +343,11 @@ class Session:
             self.journal_fh.close()
         except OSError:
             pass
+        if self.recorder is not None:
+            # A live daemon shutting down before the drained-tail confirmation
+            # must leave an explicit interruption marker, never a "complete"
+            # replay whose true end is unknown.
+            self.recorder.mark_interrupted("daemon_shutdown_before_finalization")
         try:
             os.unlink(self.cfg.socket_path(self.session_id))
         except OSError:
@@ -384,6 +407,10 @@ class Session:
         self.ring.append(chunk)
         for line in self.parser.feed(start, chunk):
             self.ring.attach_lines(line.offset, [line])
+        if self.recorder is not None:
+            # Independent of the ring: ring eviction never removes recorded
+            # bytes, and a slow/full recording queue never blocks this path.
+            self.recorder.record_chunk(start, chunk)
         self._write_state_throttled()
         if self.read_waiters:
             waiters, self.read_waiters = self.read_waiters, []
@@ -499,6 +526,11 @@ class Session:
         if self.guard is not None:
             self.guard.close()
             self.guard = None
+        if self.recorder is not None:
+            # The PTY tail has actually been read to EIO here; only now may the
+            # recorder publish a manifest that accounts for the whole range.
+            rec_status = self.recorder.finish(self.exit, self.final_offset)
+            log.info("recording %s finalized as %s", self.session_id, rec_status)
         self._write_state()
         self._event({
             "ev": "final",
@@ -537,6 +569,7 @@ class Session:
             "failure": self.failure,
             "pending_inputs": self.input_queue.qsize(),
             "in_flight": self.in_flight is not None,
+            "recording": self.recorder.public_view() if self.recorder is not None else None,
         }
 
     def _write_state(self) -> None:

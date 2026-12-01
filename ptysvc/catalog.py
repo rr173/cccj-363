@@ -28,18 +28,31 @@ CREATE TABLE IF NOT EXISTS meta (
 
 
 def connect(path: str, readonly: bool = False) -> sqlite3.Connection:
-    if readonly:
-        uri = f"file:{path}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=10.0, check_same_thread=False)
-    else:
-        conn = sqlite3.connect(path, timeout=10.0, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
+    # All connections share the WAL database established once by init().  We do
+    # NOT re-issue "PRAGMA journal_mode=WAL" per connection: that takes an
+    # exclusive lock and was the contention point when many short-lived
+    # connections open concurrently.  The mode persists in the database file.
+    conn = sqlite3.connect(path, timeout=10.0, check_same_thread=False)
     conn.execute("PRAGMA busy_timeout=10000")
+    if readonly:
+        # query_only blocks writes without the mode=ro shared-memory stall.
+        conn.execute("PRAGMA query_only=ON")
     return conn
 
 
+def ensure_wal(path: str) -> None:
+    """Persist WAL journal mode once, at catalogue initialisation."""
+    conn = sqlite3.connect(path, timeout=10.0, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def init(path: str) -> None:
+    ensure_wal(path)
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
