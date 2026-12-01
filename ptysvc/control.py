@@ -52,6 +52,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 from . import catalog, journal, playback, page as page_mod, proto, replay_reader, reservation, supervisor
 from . import config
+from . import exam as exam_mod
 from . import recorder as recorder_mod
 from .config import Config, read_json
 from .supervisor import BackendError
@@ -516,6 +517,10 @@ class Hub:
         # (or a claim plus crash recovery) cannot spawn the same ticket twice.
         self.start_locks: dict[str, asyncio.Lock] = {}
         self.seats = SeatManager(cfg, self) if cfg.seat_mode else None
+        # Background loops that keep exam state complete without anyone
+        # polling: deadline collection and executor-role heartbeats.
+        self.exam_task: asyncio.Task | None = None
+        self.heartbeat_task: asyncio.Task | None = None
 
     # -- catalogue -----------------------------------------------------
     def row(self, session_id: str) -> dict | None:
@@ -632,8 +637,34 @@ class Hub:
                 except Exception:
                     pass
 
+    # -- exams ---------------------------------------------------------
+    async def exam_loop(self) -> None:
+        """Collect every exam whose deadline has passed.
+
+        Every online control process runs this, so an expiring exam is frozen
+        even when no student, instructor or WebSocket client is around.  The
+        durable transaction (``exam_mod.finalize_due``) makes concurrent sweeps
+        harmless, so every control process may run it without coordination.
+        """
+        while not self.stopping.is_set():
+            try:
+                await asyncio.to_thread(exam_mod.finalize_due, self.cfg.db_path)
+            except Exception:
+                log.exception("exam deadline sweep failed")
+            try:
+                await asyncio.wait_for(self.stopping.wait(),
+                                       self.cfg.exam_sweep_interval)
+            except asyncio.TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                return
+
     async def shutdown(self) -> None:
         self.stopping.set()
+        if self.exam_task is not None:
+            self.exam_task.cancel()
+        if self.heartbeat_task is not None:
+            self.heartbeat_task.cancel()
         if self.seats is not None:
             await self.seats.stop()
         if self.presence_task is not None:
@@ -1014,6 +1045,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     cfg = cfg or Config()
     cfg.ensure_dirs()
     catalog.init(cfg.db_path)
+    exam_mod.init(cfg.db_path)
     if cfg.playback_enabled:
         playback.init(cfg.db_path)
         if not cfg.instructor_password:
@@ -1038,6 +1070,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         hub.stopping.clear()
         hub.presence_task = asyncio.create_task(hub.presence_loop(), name="presence")
+        hub.exam_task = asyncio.create_task(hub.exam_loop(), name="exam-sweep")
         if hub.seats is not None:
             hub.seats.start()
         yield
@@ -1064,9 +1097,159 @@ def create_app(cfg: Config | None = None) -> FastAPI:
         return out
 
     # ==================================================================
-    # Playback / replay HTTP surface (only mounted when playback is on)
+    # Timed terminal exams (instructor HTTP surface; expected answers never
+    # appear in any response reachable without the deployment credential)
     # ==================================================================
     instructor_scheme = HTTPBasic(auto_error=False)
+
+    def _exam_error(exc: exam_mod.ExamError) -> HTTPException:
+        return HTTPException(exc.status, detail={"error": exc.code,
+                                                 "message": exc.message})
+
+    def require_instructor_exam(credentials: HTTPBasicCredentials | None = Depends(
+            instructor_scheme)) -> str:
+        """Instructor credential check for the exam surface.
+
+        The deployment credential is required.  If the exam surface is not
+        configured (no password) it is closed entirely, so a default install
+        never exposes expected answers or collection to an anonymous caller.
+        The student-facing terminal channel is unaffected: it is exercised by
+        the preloaded program, not by HTTP.
+        """
+        import hmac
+
+        if not cfg.instructor_password:
+            raise HTTPException(
+                403, detail={"error": "exam_not_configured",
+                             "message": "the exam surface requires a deployment "
+                                        "instructor password"})
+        ok = (
+            credentials is not None
+            and hmac.compare_digest(credentials.username, cfg.instructor_user)
+            and hmac.compare_digest(credentials.password or "",
+                                    cfg.instructor_password or "")
+        )
+        if not ok:
+            raise HTTPException(
+                401,
+                headers={"WWW-Authenticate": 'Basic realm="ptysvc-exam"'},
+                detail={"error": "unauthorized",
+                        "message": "instructor credentials required"})
+        return credentials.username
+
+    async def _exam_status(session_id: str) -> dict:
+        view = await asyncio.to_thread(exam_mod.get_by_session,
+                                       cfg.db_path, session_id)
+        if view is None:
+            raise HTTPException(404, detail={"error": "exam_not_found",
+                                             "message": "this session has no exam"})
+        return view
+
+    @app.post("/sessions/{session_id}/exam")
+    async def start_exam(session_id: str, body: dict | None = None,
+                         user: str = Depends(require_instructor_exam)):
+        """Open the one exam round of a running practice session.
+
+        A resend with the same ``request_no`` returns the original exam; the
+        same request with different items/deadline, or a second round on the
+        same session, is refused with 409.
+        """
+        body = body or {}
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        state = hub.state(session_id)
+        be = await hub.connect_backend(session_id)
+        live = await _live_status(hub, be) if be is not None else state
+        if (live or {}).get("state") != "running":
+            raise HTTPException(409, detail={"error": "session_not_running",
+                                             "message": "the exam can only be "
+                                                        "started on a running "
+                                                        "practice session"})
+        try:
+            view, created = await asyncio.to_thread(
+                exam_mod.start_exam, cfg.db_path, session_id,
+                body.get("request_no"), body.get("items"),
+                body.get("deadline"), user)
+        except exam_mod.ExamError as exc:
+            raise _exam_error(exc)
+        return JSONResponse(view, status_code=201 if created else 200)
+
+    @app.get("/sessions/{session_id}/exam")
+    async def exam_status(session_id: str,
+                          _user: str = Depends(require_instructor_exam)):
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        return await _exam_status(session_id)
+
+    @app.post("/sessions/{session_id}/exam/collect")
+    async def collect_exam(session_id: str,
+                           user: str = Depends(require_instructor_exam)):
+        """Collect early (active only before the deadline); idempotent resend."""
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        view = await _exam_status(session_id)
+        try:
+            result = await asyncio.to_thread(exam_mod.collect, cfg.db_path,
+                                             view["exam_id"], user)
+        except exam_mod.ExamError as exc:
+            raise _exam_error(exc)
+        return result
+
+    @app.get("/sessions/{session_id}/exam/result")
+    async def exam_result(session_id: str,
+                          _user: str = Depends(require_instructor_exam)):
+        """Final result: collection reason, adopted submission, per-item score.
+
+        Available after collection only; it is derived from the durable exam
+        state, so it survives session/daemon/control restarts.  Expected
+        answers appear here and nowhere reachable by a student client.
+        """
+        view = await _exam_status(session_id)
+        try:
+            return await asyncio.to_thread(exam_mod.result, cfg.db_path,
+                                           view["exam_id"])
+        except exam_mod.ExamError as exc:
+            raise _exam_error(exc)
+
+    @app.get("/sessions/{session_id}/exam/submissions")
+    async def exam_submissions(session_id: str,
+                               _user: str = Depends(require_instructor_exam)):
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        try:
+            return {"submissions": await asyncio.to_thread(
+                exam_mod.list_receipts, cfg.db_path, session_id)}
+        except exam_mod.ExamError as exc:
+            raise _exam_error(exc)
+
+    @app.get("/sessions/{session_id}/exam/submissions/{submission_no}")
+    async def exam_receipt(session_id: str, submission_no: str,
+                           _user: str = Depends(require_instructor_exam)):
+        """The retrievable receipt of one successful save (idempotent)."""
+        if hub.row(session_id) is None:
+            raise HTTPException(404, detail={"error": "not_found",
+                                             "message": "no such session"})
+        try:
+            return await asyncio.to_thread(exam_mod.receipt, cfg.db_path,
+                                           session_id, submission_no)
+        except exam_mod.ExamError as exc:
+            raise _exam_error(exc)
+
+    @app.get("/sessions/{session_id}/exam/items")
+    async def exam_items(session_id: str,
+                         _user: str = Depends(require_instructor_exam)):
+        """Item numbers only (the terminal ``items`` command shows the same)."""
+        view = await _exam_status(session_id)
+        return {"exam_id": view["exam_id"], "items": view["items"],
+                "item_count": view["item_count"]}
+
+    # ==================================================================
+    # Playback / replay HTTP surface (only mounted when playback is on)
+    # ==================================================================
 
     def require_instructor(credentials: HTTPBasicCredentials | None = Depends(
             instructor_scheme)) -> str:
@@ -1513,6 +1696,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--instructor-user", default=None)
     parser.add_argument("--instructor-password", default=None)
     parser.add_argument("--playback-page-max", type=int, default=None)
+    parser.add_argument("--exam-sweep-interval", type=float, default=None,
+                        help="seconds between exam deadline collections")
     args = parser.parse_args(argv)
     overrides = {"home": args.home} if args.home else {}
     if args.seat_mode:
@@ -1530,6 +1715,7 @@ def main(argv: list[str] | None = None) -> int:
         ("instructor_user", args.instructor_user),
         ("instructor_password", args.instructor_password),
         ("playback_page_max", args.playback_page_max),
+        ("exam_sweep_interval", args.exam_sweep_interval),
     ):
         if value is not None:
             overrides[key] = value

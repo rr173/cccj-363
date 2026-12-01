@@ -275,6 +275,88 @@ class SeatControlProcess(ControlProcess):
 
 
 # ---------------------------------------------------------------------------
+# Timed exams
+# ---------------------------------------------------------------------------
+EXAM_USER = "trainer"
+EXAM_PASSWORD = "coach-secret-123"
+EXAM_AUTH = (EXAM_USER, EXAM_PASSWORD)
+
+EXAM_ENV = {
+    "PTYSVC_INSTRUCTOR_USER": EXAM_USER,
+    "PTYSVC_INSTRUCTOR_PASSWORD": EXAM_PASSWORD,
+}
+
+
+def exam_config(home: str, **overrides) -> config_mod.Config:
+    params = dict(
+        home=home,
+        instructor_user=EXAM_USER,
+        instructor_password=EXAM_PASSWORD,
+        exam_sweep_interval=0.05,
+    )
+    params.update(overrides)
+    return config_mod.Config(**params)
+
+
+def _wait_health(port: int, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(f"http://127.0.0.1:{port}/healthz", timeout=0.5).status_code == 200:
+                return
+        except httpx.HTTPError:
+            time.sleep(0.05)
+    raise RuntimeError("control service did not start")
+
+
+@pytest.fixture
+def exam_control(tmp_path):
+    """One in-process control service with the exam surface enabled."""
+    home = str(tmp_path / "home")
+    os.makedirs(home)
+    app = control_mod.create_app(exam_config(home))
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                           log_level="warning"))
+    import threading
+
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    _wait_health(port)
+    handle = ControlHandle(home=home, port=port, server=server, thread=thread)
+    handle.instructor_auth = EXAM_AUTH
+    try:
+        yield handle
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        cleanup_daemons(home)
+
+
+class ExamControlProcess(ControlProcess):
+    """A separate killable control process with the exam surface enabled."""
+
+    def __init__(self, home: str, env: dict | None = None):
+        extra = dict(EXAM_ENV)
+        extra["PTYSVC_EXAM_SWEEP_INTERVAL"] = "0.05"
+        if env:
+            extra.update(env)
+        super().__init__(home, env=extra)
+        self.instructor_auth = EXAM_AUTH
+
+
+def exam_control_process(home: str, env: dict | None = None) -> ExamControlProcess:
+    return ExamControlProcess(home, env=env)
+
+
+def exam_http(ctl, method: str, path: str, **kwargs):
+    """Call the instructor surface with the deployment credential."""
+    kwargs.setdefault("auth", getattr(ctl, "instructor_auth", EXAM_AUTH))
+    kwargs.setdefault("timeout", 30)
+    return httpx.request(method, f"{ctl.base}{path}", **kwargs)
+
+
+# ---------------------------------------------------------------------------
 # Websocket helper: one receiver task per client, so tests may send and wait
 # concurrently (which is exactly what a handoff race does).
 # ---------------------------------------------------------------------------

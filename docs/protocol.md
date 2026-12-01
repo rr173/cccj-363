@@ -32,8 +32,16 @@
 | `DELETE` | `/replay/{token}` | （讲师）撤回一条链接（仅影响该链接，幂等） |
 | `GET` | `/replay/{token}` | 链接自持说明（无需讲师凭据） |
 | `GET` | `/replay/{token}/pages` | 链接持有人分页读取，`?offset=&max_bytes=`，逐段区分 data/gap/redaction |
+| `POST` | `/sessions/{id}/exam` | （讲师）在一场运行中的练习上开考；同号重送返回原考试，参数冲突/重开一轮拒绝 |
+| `GET` | `/sessions/{id}/exam` | （讲师）考试状态（不含标准答案） |
+| `POST` | `/sessions/{id}/exam/collect` | （讲师）截止前提前收卷；重送幂等 |
+| `GET` | `/sessions/{id}/exam/result` | （讲师）收卷后成绩：原因、采用提交号、逐题得分与总分 |
+| `GET` | `/sessions/{id}/exam/submissions` | （讲师）全部成功保存回执 |
+| `GET` | `/sessions/{id}/exam/submissions/{no}` | （讲师）按提交号取回执 |
+| `GET` | `/sessions/{id}/exam/items` | （讲师）仅题项编号 |
 
 录制生命周期、链接/屏蔽/分页语义与错误码见 [`replay.md`](replay.md)。
+考试接口、终端作答命令、判分与时间裁定见 [`exam.md`](exam.md)。
 
 `GET /sessions/{id}/inputs?client=X` 的返回：
 
@@ -180,3 +188,26 @@ AF_UNIX 帧：`u32 大端长度 | JSON`。凭证在 `hello` 中给出
 daemon 对每个连接的命令**并发**处理，但 `input` 的准入判断（去重、代次、入队）
 在读到帧时同步完成，因此同一连接上的浏览器消息顺序就是 daemon 的裁决顺序。
 控制服务写帧也严格按浏览器到达顺序同步 `write`，等待回包则在独立任务里。
+
+## 4. 考试保存通道（练习进程 → daemon）
+
+限时考试里，学员的作答草稿只存在于练习进程内存。`save` 命令不经过 PTY 回传，
+而是练习进程连到 daemon 在每个会话旁监听的 AF_UNIX `exam.sock`
+（`<sessions>/<id>.x` 或短路径 socket 目录内），发送一行 JSON：
+
+```jsonc
+{"op":"save","submission_no":"S-7","answers":{"q1":"red","q2":"blue"}}
+// 或 {"op":"items"}
+```
+
+daemon 用 `SO_PEERCRED` 核验对端 pid 必须是本会话的练习进程（学员的终端/其它
+本地进程无法直连伪造），随后在共享 SQLite 里以串行事务裁定，回复一行 JSON：
+
+```jsonc
+{"ok":true,"seq":4,"duplicate":false,"item_count":2}
+{"ok":false,"error":"deadline_passed","message":"..."}
+```
+
+练习进程据回复打印 `SAVED …` 或 `SAVE_FAILED …`。**PTY 写入回执与回显都不是
+提交结果**；只有服务端在共享库里成功落了一条提交，才有回执与分数。该通道的
+路径通过环境变量 `PTY_EXAM_SOCK` 交给练习进程，故开考可以发生在练习启动之后。

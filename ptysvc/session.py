@@ -34,6 +34,8 @@ import json
 import logging
 import os
 import signal
+import socket
+import struct
 import time
 
 from . import proc, proto
@@ -202,6 +204,13 @@ class Session:
         self._last_state_write = 0.0
         self._last_presence_check = 0.0
 
+        # Exam save channel: the exercise program alone may submit, and the
+        # daemon forwards its save to the control service, which owns the
+        # authoritative decision in the shared SQLite exam state.  Nothing on
+        # this path goes through the PTY, so echoed input is never a result.
+        self.exam_server: asyncio.AbstractServer | None = None
+        self.exam_path = cfg.exam_channel_path(session_id)
+
     # ==================================================================
     # start / stop
     # ==================================================================
@@ -222,6 +231,8 @@ class Session:
             pass
         self.server = await asyncio.start_unix_server(self._handle_conn, path=sock_path, backlog=64)
         os.chmod(sock_path, 0o600)
+        self._init_exam_store()
+        await self._start_exam_channel()
         self.created_at = time.time()
         self.tasks.add(self.loop.create_task(self._housekeep(), name="housekeep"))
         if not self.start_new:
@@ -265,6 +276,7 @@ class Session:
             "PTY_SESSION": self.secret,
             "PTY_FLOOD_LINES": str(self.cfg.flood_lines),
             "PTY_FLOOD_BYTES": str(self.cfg.flood_bytes),
+            "PTY_EXAM_SOCK": self.exam_path,
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -307,6 +319,122 @@ class Session:
         self._event({"ev": "started", "pid": self.pid, "state": self.state})
         log.info("session %s started pid=%s", self.session_id, self.pid)
 
+    def _init_exam_store(self) -> None:
+        """Ensure the exam tables exist in the shared catalogue.
+
+        The daemon adjudicates saves itself, so it must not depend on a control
+        process having created the exam schema first.  ``exam.init`` only adds
+        the exam tables (idempotently); the catalogue itself is always created
+        by the control service before a daemon is spawned.
+        """
+        try:
+            from . import exam as exam_mod
+
+            exam_mod.init(self.cfg.db_path)
+        except Exception:
+            log.exception("could not initialise the exam store")
+
+    async def _start_exam_channel(self) -> None:
+        """Bind the exercise-only save channel.
+
+        Any user holding input authority can type, echo and kill the exercise;
+        so the channel refuses every peer except the *exercise process* itself
+        (verified with ``SO_PEERCRED``).  A student's terminal (or another
+        local process) therefore cannot reach the save path directly, and the
+        control service — never the PTY — makes the accept/reject decision.
+        """
+        try:
+            os.unlink(self.exam_path)
+        except OSError:
+            pass
+        try:
+            self.exam_server = await asyncio.start_unix_server(
+                self._handle_exam_conn, path=self.exam_path, backlog=16)
+            os.chmod(self.exam_path, 0o600)
+        except OSError:
+            log.exception("could not start exam channel for %s", self.session_id)
+            self.exam_server = None
+
+    @staticmethod
+    def _peer_pid(sock) -> int | None:
+        if sock is None:
+            return None
+        try:
+            peer = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                   struct.calcsize("3i"))
+            pid, _uid, _gid = struct.unpack("3i", peer)
+            return pid
+        except (OSError, AttributeError):
+            return None
+
+    async def _handle_exam_conn(self, reader: asyncio.StreamReader,
+                                writer: asyncio.StreamWriter) -> None:
+        try:
+            sock = writer.get_extra_info("socket")
+            peer_pid = self._peer_pid(sock)
+            if self.pid is None or peer_pid != self.pid:
+                writer.write(b'{"ok":false,"error":"forbidden"}\n')
+                await writer.drain()
+                return
+            raw = await asyncio.wait_for(reader.readuntil(b"\n"), 10.0)
+            if len(raw) > self.cfg.max_input_frame:
+                writer.write(b'{"ok":false,"error":"too_large"}\n')
+                await writer.drain()
+                return
+            try:
+                req = json.loads(raw.decode())
+            except ValueError:
+                writer.write(b'{"ok":false,"error":"bad_json"}\n')
+                await writer.drain()
+                return
+            reply = await self._exam_request(req)
+            writer.write(json.dumps(reply, separators=(",", ":")).encode() + b"\n")
+            await writer.drain()
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError,
+                OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _exam_request(self, req: dict) -> dict:
+        """Adjudicate one exercise-originated exam request.
+
+        The decision is made here, in the session daemon, against the shared
+        SQLite exam state: the exercise process has actually parsed a complete
+        command, and the daemon is the server that owns the PTY.  Keeping this
+        off the control plane means a save is accepted/refused correctly even
+        when no control process is currently attached (e.g. it was killed and
+        has not restarted) — the durable state is the same one the HTTP
+        instructor surface reads.
+        """
+        op = req.get("op")
+        from . import exam as exam_mod
+
+        try:
+            if op == "items":
+                view = await asyncio.to_thread(
+                    exam_mod.get_by_session, self.cfg.db_path, self.session_id)
+                if view is None:
+                    return {"ok": False, "error": "no_exam",
+                            "message": "this session has no exam"}
+                return {"ok": True, "items": view.get("items") or []}
+            if op != "save":
+                return {"ok": False, "error": "bad_op"}
+            receipt = await asyncio.to_thread(
+                exam_mod.submit, self.cfg.db_path, self.session_id,
+                req.get("submission_no"), req.get("answers"))
+        except exam_mod.ExamError as exc:
+            return {"ok": False, "error": exc.code, "message": exc.message}
+        except Exception:
+            log.exception("exam request failed for %s", self.session_id)
+            return {"ok": False, "error": "server_error"}
+        return {"ok": True, "seq": receipt["seq"],
+                "duplicate": bool(receipt.get("duplicate")),
+                "item_count": receipt.get("item_count", 0)}
+
     async def shutdown(self, reason: str = "signal", kill: bool = False) -> None:
         if self.closed:
             return
@@ -321,6 +449,17 @@ class Session:
                 self.guard.signal(signal.SIGKILL)
         if self.server is not None:
             self.server.close()
+        if self.exam_server is not None:
+            self.exam_server.close()
+            try:
+                await self.exam_server.wait_closed()
+            except Exception:
+                pass
+            self.exam_server = None
+            try:
+                os.unlink(self.exam_path)
+            except OSError:
+                pass
         for peer in list(self.peers.values()):
             peer.close()
         self.peers.clear()

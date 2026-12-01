@@ -76,6 +76,9 @@ class Config:
     seat_sweep_interval: float = 0.25
     seat_starting_grace: float = 15.0
     seat_retry_interval: float = 0.5
+    # timed terminal exams (instructor HTTP surface; available whenever an
+    # instructor password is configured, closed with 403 otherwise)
+    exam_sweep_interval: float = 0.2
 
     def __post_init__(self) -> None:
         self.home = os.path.abspath(self.home)
@@ -103,7 +106,9 @@ class Config:
         the home directory when it is short, otherwise in a short private
         directory under /tmp (one per home, discovered from a marker file)."""
         preferred = os.path.join(self.home, "sockets")
-        if len(os.path.join(preferred, "s" * 32 + ".sock").encode()) <= 100:
+        # The main session socket plus a one-byte exam-channel suffix must both
+        # fit in the AF_UNIX limit, so reserve two extra bytes here.
+        if len(os.path.join(preferred, "s" * 32 + ".sock").encode()) <= 98:
             return preferred
         import hashlib
 
@@ -150,6 +155,12 @@ class Config:
     def daemon_config_path(self, session_id: str) -> str:
         return os.path.join(self.session_dir(session_id), "daemon.json")
 
+    def exam_channel_path(self, session_id: str) -> str:
+        # AF_UNIX paths are bounded; the exam channel lives beside the session
+        # socket in the short socket directory (<home>/sockets or /tmp).  The
+        # suffix stays short so the base-socket length check still covers it.
+        return os.path.join(self.socket_dir, f"{session_id}.x")
+
     def log_path(self, session_id: str) -> str:
         return os.path.join(self.session_dir(session_id), "daemon.log")
 
@@ -189,6 +200,7 @@ _ENV_MAP = {
     "PTYSVC_INSTRUCTOR_USER": ("instructor_user", str),
     "PTYSVC_INSTRUCTOR_PASSWORD": ("instructor_password", str),
     "PTYSVC_PLAYBACK_PAGE_MAX": ("playback_page_max", int),
+    "PTYSVC_EXAM_SWEEP_INTERVAL": ("exam_sweep_interval", float),
 }
 
 

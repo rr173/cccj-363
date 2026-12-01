@@ -38,6 +38,17 @@
 学员仅凭链接 token 分页读取，页面逐段区分原始字节、未录到的缺段与屏蔽段。
 未开启回放时，所有原有接口与协议保持不变。
 
+另有**限时终端实操考试**（在正在运行的练习上开考，见 [`docs/exam.md`](docs/exam.md)）：
+讲师用部署配置的凭据通过 HTTP 为一场运行的练习开考（题项编号、各题正确短答案、
+绝对截止时间），同一场只开一轮、相同请求重送返回原考试、参数冲突拒绝；学员就在
+原来的练习终端里用新增的 `answer`/`clear`/`draft`/`save`/`items` 命令编辑草稿并
+提交整份答卷。只有练习进程真处理了完整 `save` 命令且服务端接受才算提交成功
+（PTY 回执与回显不算），成功保存可按提交号重取回执、同号重送只回原回执。讲师可
+提前收卷、到点自动收卷；收卷取最后一次成功保存的整份答卷，逐题精确比较、每题
+一分、空缺不得分，并能区分从未提交与交过空卷。考试状态在共享目录库，控制进程
+重启/切换、练习或 daemon 退出都不会丢失已保存答卷，也不以草稿补卷。未配置讲师
+口令时考试 HTTP 面整体关闭。
+
 ## 快速开始
 
 ```bash
@@ -100,7 +111,7 @@ curl -s -XPOST localhost:8700/tickets/stu-42/cancel
 ## 可复跑验证
 
 ```bash
-.venv/bin/python -m pytest tests/ -v          # 48 个用例：单元 + 端到端，约 100 秒
+.venv/bin/python -m pytest tests/ -v          # 99 个用例：单元 + 端到端，约 4 分钟
 .venv/bin/python scripts/demo.py               # 人工演示：中文半个字符 / 快速交权 / 慢订阅者
 ```
 
@@ -151,6 +162,24 @@ curl -s -XPOST localhost:8700/tickets/stu-42/cancel
 | 存储跟不上/故障只产生缺段，不阻塞练习且不无限堆积 | `test_storage_backlog_gaps_never_block` |
 | 守护进程在尾部确认前消失 → 录制 `interrupted`，不可发布 | `test_daemon_death_before_final_marks_interrupted` |
 | 关闭回放时原接口与 WS 协议不变、无录制目录、无回放路由 | `test_disabled_playback_keeps_original_protocol` |
+
+限时终端考试（`tests/test_exam.py` 端到端 + `tests/test_exam_units.py` 单元）：
+
+| 验收项 | 用例 |
+| --- | --- |
+| 开考幂等、同场只一轮、参数冲突拒绝、凭据必需 | `test_open_exam_is_idempotent_and_conflicts_rejected`、`test_instructor_credentials_required` |
+| 真实终端保存成功、可按提交号重取回执、同号重送只回原回执 | `test_terminal_save_is_authoritative_and_duplicate_stable` |
+| PTY 回执/回显不算提交、残缺命令不产生保存 | `test_pty_receipt_and_echo_are_not_a_submission`、`test_exam_does_not_change_ordinary_practice` |
+| 提前收卷取最后成功保存、成绩冻结、迟到命令/重试不改结果 | `test_early_collection_adopts_last_save_and_freezes` |
+| 到点自动收卷（无人轮询）、截止后拒绝新提交 | `test_deadline_collects_automatically_without_polling`、`test_late_save_after_deadline_before_sweep_is_refused` |
+| 空卷与从未提交可区分 | `test_blank_sheet_is_distinct_from_never_submitted` |
+| 草稿编辑不替换已保存答卷 | `test_draft_edits_do_not_replace_saved_sheet` |
+| 练习退出 / daemon 重启后成绩可查，不以草稿补卷 | `test_result_survives_exercise_exit_and_daemon_restart` |
+| 控制进程被强杀后另一进程继续查询与收卷；无控制进程时保存仍被裁定 | `test_control_kill_between_save_and_collect_keeps_result`、`test_save_survives_control_process_being_dead` |
+| 多控制进程共享同一考试与回执 | `test_two_control_processes_share_exam` |
+| 学员无法直连考试通道伪造保存；标准答案不出现在任何学员可见面 | `test_student_cannot_forge_a_save_on_the_channel`、`test_expected_answers_never_reach_the_student` |
+| 非运行会话拒绝开考；真实 PTY 下保存与收卷并发结果确定 | `test_exam_cannot_start_on_a_finished_session`、`test_collect_during_terminal_saves_is_deterministic` |
+| 截止边界与保存/收卷并发按服务端顺序裁定、逐题精确判分 | 单元：`test_deadline_boundary_is_decided_by_server_clock`、`test_save_and_collect_serialise_without_double_effect`、`test_exact_matching_and_last_submission_wins` |
 
 ## 关键设计取舍
 
@@ -225,15 +254,17 @@ PTY”的帧在交权后必然被拒（`stale_owner`）。已经写入的帧不�
 | `recording_queue_bytes` | 8 MiB | 录制交接队列字节上限，满则记缺段，不阻塞练习/旁观 |
 | `recording_fsync_interval` | 1.0 s | 录制段文件 fsync 节流间隔 |
 | `playback_enabled` | 关 | 挂载回放 HTTP 面（状态/链接/屏蔽/读页） |
-| `instructor_user` / `instructor_password` | `instructor` / 未设置 | 回放面讲师 Basic 凭据（启用回放必须设置口令） |
+| `instructor_user` / `instructor_password` | `instructor` / 未设置 | 回放与考试面讲师 Basic 凭据（启用回放必须设置口令；设置后考试面可用） |
 | `playback_page_max` | 64 KiB | 回放单页服务端字节上限 |
+| `exam_sweep_interval` | 0.2 s | 控制进程后台考试收卷/巡检节拍 |
 
 ## 目录
 
 ```
 ptysvc/
-  control.py        HTTP API + WebSocket 网关（可多开、可强杀），含回放路由
+  control.py        HTTP API + WebSocket 网关（可多开、可强杀），含回放与考试路由
   reservation.py    席位/票的持久状态机（SQLite 串行事务，跨进程共享）
+  exam.py           限时考试的持久状态机（开考/保存/收卷/判分，跨进程共享）
   playback.py       回放链接与永久屏蔽的持久存储（SQLite）
   recorder.py       守护进程内的原始字节落盘录制（工作线程 + 有界队列 + 预算）
   replay_reader.py  录制清单/段文件的只读回放读取与缺段判定

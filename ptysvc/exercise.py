@@ -9,13 +9,32 @@ the session service from the outside:
 * switches to a large deterministic output burst on ``flood``,
 * emits a string split *inside* a multi-byte UTF-8 character on ``utf8``,
 * prints ``DONE 0`` and exits on ``quit``.
+
+Exam commands
+-------------
+The same program carries the terminal side of a timed exam; these commands
+only exist while an exam is open for this session:
+
+* ``items``               list the item numbers (never the expected answers),
+* ``answer <item> <text>``  set an item in the local draft,
+* ``clear <item>``        empty one item of the draft (or all with no item),
+* ``draft``               show the current draft,
+* ``save <submission_no>``  hand the whole draft to the server once.
+
+The draft lives only in this process.  A save is transmitted to the server
+over an inherited (non-PTY) socket, so the bytes a student types and the echo
+on the terminal are never mistaken for a submission.  The server alone decides
+whether a save was accepted; this program prints whatever it answered.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import select
+import shlex
 import signal
+import socket
 import sys
 import termios
 import time
@@ -24,6 +43,60 @@ import tty
 START = time.monotonic()
 _out = sys.stdout.buffer
 
+MAX_DRAFT_BYTES = 512 * 1024
+
+
+class ExamChannel:
+    """One-connection channel to the session daemon for a single save.
+
+    The path is handed over the environment at spawn time, so an exam may be
+    started long after the exercise program is already running.  The daemon
+    verifies (via ``SO_PEERCRED``) that the peer is this very exercise process,
+    then adjudicates the request against the shared exam state.  Nothing about
+    the save travels over the PTY, so no amount of echoed/typed bytes can be
+    mistaken for a successful submission.
+    """
+
+    def __init__(self) -> None:
+        self.path = os.environ.get("PTY_EXAM_SOCK") or ""
+
+    @property
+    def available(self) -> bool:
+        return bool(self.path)
+
+    def submit(self, submission_no: str, answers: dict) -> dict:
+        return self.request({"op": "save", "submission_no": submission_no,
+                             "answers": answers})
+
+    def request(self, payload: dict) -> dict:
+        if not self.path:
+            return {"ok": False, "error": "no_exam",
+                    "message": "this session has no exam"}
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(20.0)
+            sock.connect(self.path)
+            body = json.dumps(payload).encode()
+            sock.sendall(body + b"\n")
+            sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+            raw = b"".join(chunks).split(b"\n", 1)[0]
+            return json.loads(raw.decode() or "{}")
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": "channel_failed", "message": str(exc)}
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
 
 class Exercise:
     def __init__(self, session: str, flood_lines: int, flood_bytes: int):
@@ -31,6 +104,8 @@ class Exercise:
         self.flood_lines = flood_lines
         self.flood_bytes = flood_bytes
         self.offset = 0
+        self.exam = ExamChannel()
+        self.draft: dict[str, str] = {}
 
     # -- output ------------------------------------------------------------
     def emit(self, text: str) -> None:
@@ -85,8 +160,114 @@ class Exercise:
                 cols = rows = -1
             self.emit(f"SIZE {cols}x{rows}")
             return True
+        if line == "help":
+            self.help()
+            return True
+        if self.exam_handle(line):
+            return True
         self.emit(f"UNKNOWN {line}")
         return True
+
+    # -- exam commands -----------------------------------------------------
+    def help(self) -> None:
+        self.emit("COMMANDS flood utf8 size quit help")
+        if self.exam.available:
+            self.emit("EXAM items | answer <item> <text> | clear [item] | "
+                      "draft | save <submission_no>")
+
+    def exam_handle(self, line: str) -> bool:
+        """Handle the answer-sheet commands; return False when not one of them."""
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            return False
+        if not argv:
+            return False
+        cmd = argv[0]
+        if cmd not in ("items", "answer", "clear", "draft", "save"):
+            return False
+        if not self.exam.available:
+            self.emit("EXAM unavailable: this session has no exam")
+            return True
+        if cmd == "items":
+            self.exam_items()
+        elif cmd == "answer":
+            self.exam_answer(argv[1:])
+        elif cmd == "clear":
+            self.exam_clear(argv[1:])
+        elif cmd == "draft":
+            self.exam_draft()
+        else:
+            self.exam_save(argv[1:])
+        return True
+
+    def _draft_size(self) -> int:
+        return len(json.dumps(self.draft).encode())
+
+    def exam_items(self) -> None:
+        # Item numbers come from the server's start request; the expected
+        # answers are never sent to a terminal.
+        reply = self.exam.request({"op": "items"})
+        if not reply.get("ok"):
+            self.emit(f"EXAM unavailable: {reply.get('error')} "
+                      f"{reply.get('message', '')}".rstrip())
+            return
+        listing = [str(i) for i in (reply.get("items") or [])]
+        if listing:
+            self.emit(f"ITEMS {len(listing)} {' '.join(listing)}")
+        else:
+            self.emit("ITEMS 0")
+
+    def exam_answer(self, args: list[str]) -> None:
+        if len(args) < 2:
+            self.emit("ERROR usage: answer <item> <text>")
+            return
+        item, value = args[0], " ".join(args[1:])
+        previous = self.draft.get(item)
+        self.draft[item] = value
+        if self._draft_size() > MAX_DRAFT_BYTES:
+            if previous is None:
+                del self.draft[item]
+            else:
+                self.draft[item] = previous
+            self.emit("ERROR draft is too large")
+            return
+        self.emit(f"ANSWER {item} set ({len(value)} chars)")
+
+    def exam_clear(self, args: list[str]) -> None:
+        if not args:
+            self.draft.clear()
+            self.emit("CLEAR all")
+            return
+        item = args[0]
+        if item not in self.draft:
+            self.emit(f"CLEAR {item} (was empty)")
+            return
+        del self.draft[item]
+        self.emit(f"CLEAR {item}")
+
+    def exam_draft(self) -> None:
+        if not self.draft:
+            self.emit("DRAFT empty")
+            return
+        for item in sorted(self.draft):
+            self.emit(f"DRAFT {item} {self.draft[item]}")
+
+    def exam_save(self, args: list[str]) -> None:
+        if len(args) != 1:
+            self.emit("ERROR usage: save <submission_no>")
+            return
+        submission_no = args[0]
+        # The draft is *not* modified by a save (or by its failure); only the
+        # server's verdict decides whether a submission exists.
+        reply = self.exam.submit(submission_no, dict(self.draft))
+        if reply.get("ok"):
+            note = "duplicate" if reply.get("duplicate") else "accepted"
+            self.emit(f"SAVED {submission_no} seq={reply.get('seq')} "
+                      f"{note} items={reply.get('item_count')}")
+        else:
+            self.emit(f"SAVE_FAILED {submission_no} {reply.get('error')} "
+                      f"{reply.get('message', '')}".rstrip())
 
 
 def main() -> int:
